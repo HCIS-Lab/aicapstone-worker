@@ -34,7 +34,7 @@ export const login = (username, password) => api.post('/login', { username, pass
 export const logout = () => api.post('/logout')
 export const getMe = () => api.get('/me')
 export const getMyStats = () => api.get('/me/stats')
-export const getLeaderboard = () => api.get('/leaderboard')
+export const getLeaderboard = (board = 'public') => api.get('/leaderboard', { params: { board } })
 
 // Groups (student accounts) — admin
 export const listUsers = () => api.get('/users')
@@ -54,6 +54,9 @@ export const listTasks = () => api.get('/tasks')
 export const getTask = (name) => api.get(`/tasks/${encodeURIComponent(name)}`)
 export const saveTask = (name, body) => api.put(`/tasks/${encodeURIComponent(name)}`, body)
 export const listDefaultTasks = () => api.get('/default-tasks')
+export const savePrivateScript = (name, body) =>
+  api.put(`/tasks/${encodeURIComponent(name)}/private`, body)
+export const deletePrivateScript = (name) => api.delete(`/tasks/${encodeURIComponent(name)}/private`)
 export const deleteTask = (name) => api.delete(`/tasks/${encodeURIComponent(name)}`)
 
 // Runs
@@ -61,6 +64,7 @@ export const listRuns = () => api.get('/runs')
 export const getRun = (id) => api.get(`/runs/${id}`)
 export const getRunLog = (id, tail = 1000) =>
   api.get(`/runs/${id}/log`, { params: { tail }, responseType: 'text', transformResponse: (d) => d })
+export const getRunEpisodes = (id) => api.get(`/runs/${id}/episodes`)
 export const rerunRun = (id) => api.post(`/runs/${id}/rerun`)
 export const cancelRun = (id) => api.post(`/runs/${id}/cancel`)
 export const deleteRun = (id) => api.delete(`/runs/${id}`)

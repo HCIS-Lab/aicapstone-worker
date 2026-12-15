@@ -68,7 +68,11 @@
             <div class="text-[10px] font-black text-gray-500 uppercase tracking-widest mb-1">Duration</div>
             <div class="text-white font-bold font-mono">{{ formatDuration(run.duration_sec) }}</div>
           </div>
-          <div v-if="run.status === 'QUEUED' && run.queue_position">
+          <div v-if="run.held_until">
+            <div class="text-[10px] font-black text-gray-500 uppercase tracking-widest mb-1">Private evaluation</div>
+            <div class="text-amber-300 font-bold text-sm">starts {{ formatLocal(run.held_until) }}</div>
+          </div>
+          <div v-else-if="run.status === 'QUEUED' && run.queue_position">
             <div class="text-[10px] font-black text-gray-500 uppercase tracking-widest mb-1">Queue</div>
             <div class="text-brand-400 font-bold font-mono">#{{ run.queue_position }}</div>
           </div>
@@ -159,6 +163,70 @@
         </div>
       </div>
 
+      <!-- Episodes: the inputs each episode started with -->
+      <div v-if="episodes.length" class="glass-card overflow-hidden mb-8">
+        <div class="p-4 border-b border-white/5 flex flex-wrap gap-3 justify-between items-center">
+          <div>
+            <h3 class="text-sm font-black text-white uppercase tracking-widest flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full bg-brand-500"></span> Episodes
+            </h3>
+            <p class="text-[11px] text-gray-500 mt-1">
+              What each episode started with: object positions (m, relative to the env origin), light, and the task text given to the policy.
+            </p>
+          </div>
+          <div class="flex gap-2 items-center">
+            <select v-model="epFilter"
+                    class="px-3 py-1.5 rounded-lg bg-surface-900 border border-white/10 text-xs text-white outline-none">
+              <option value="all">All ({{ episodes.length }})</option>
+              <option value="succeeded">Succeeded ({{ epCount('succeeded') }})</option>
+              <option value="failed">Failed ({{ epCount('failed') }})</option>
+            </select>
+          </div>
+        </div>
+        <div class="max-h-[32rem] overflow-auto">
+          <table class="w-full text-xs">
+            <thead class="sticky top-0 bg-surface-900">
+              <tr class="text-[10px] font-black text-gray-500 uppercase tracking-widest">
+                <th class="px-4 py-3 text-left w-12">#</th>
+                <th class="px-4 py-3 text-left w-24">Result</th>
+                <th class="px-4 py-3 text-left">Task text</th>
+                <th class="px-4 py-3 text-left">Object positions (x, y, z)</th>
+                <th class="px-4 py-3 text-left">Light</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-white/[0.04]">
+              <tr v-for="e in shownEpisodes" :key="e.episode" class="align-top">
+                <td class="px-4 py-3 font-mono text-gray-500">{{ e.episode + 1 }}</td>
+                <td class="px-4 py-3">
+                  <span :class="['px-2 py-0.5 rounded-full text-[10px] font-black uppercase',
+                    e.status === 'succeeded' ? 'bg-emerald-500/20 text-emerald-400'
+                    : e.status === 'failed' ? 'bg-red-500/20 text-red-400' : 'bg-white/10 text-gray-400']">
+                    {{ e.status }}
+                  </span>
+                </td>
+                <td class="px-4 py-3 text-gray-300">{{ e.instruction || '—' }}</td>
+                <td class="px-4 py-3 font-mono text-gray-400">
+                  <div v-for="(pos, name) in e.factors?.object_position || {}" :key="name">
+                    <span class="text-gray-500">{{ name }}</span> {{ pos.map(v => v.toFixed(3)).join(', ') }}
+                  </div>
+                  <span v-if="!Object.keys(e.factors?.object_position || {}).length">—</span>
+                </td>
+                <td class="px-4 py-3 font-mono text-gray-400">
+                  <div v-for="(v, name) in e.factors?.lighting || {}" :key="name">
+                    {{ Math.round(v[0]) }} · {{ Math.round(v[1]) }} K
+                  </div>
+                  <span v-if="!Object.keys(e.factors?.lighting || {}).length">—</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="p-3 border-t border-white/5 text-[10px] font-mono text-gray-500 flex justify-between">
+          <span>{{ episodes.length }} episodes<template v-if="episodeSeed != null"> · seed {{ episodeSeed }}</template></span>
+          <span v-if="run.status === 'RUNNING'" class="text-emerald-400">refreshing every 3s</span>
+        </div>
+      </div>
+
       <!-- Log -->
       <div class="glass-card overflow-hidden mb-8">
         <div class="p-4 border-b border-white/5 flex flex-wrap gap-3 justify-between items-center">
@@ -224,7 +292,7 @@ import { useRouter } from 'vue-router'
 import { Pie } from 'vue-chartjs'
 import { Chart as ChartJS, ArcElement, Tooltip, Legend } from 'chart.js'
 import {
-  getRun, getRunLog, rerunRun, cancelRun, deleteRun, runVideoUrl, errorText,
+  getRun, getRunLog, getRunEpisodes, rerunRun, cancelRun, deleteRun, runVideoUrl, errorText,
 } from '../api'
 import { useUiStore } from '../stores/ui'
 import { formatLocal } from '../utils/datetime'
@@ -349,7 +417,26 @@ async function tick() {
   const wasActive = ['QUEUED', 'RUNNING', 'UPLOADING'].includes(run.value?.status)
   await fetchRun()
   // Keep pulling the log while active, plus once more as it finishes.
-  if (wasActive || run.value?.status === 'RUNNING') fetchLog()
+  if (wasActive || run.value?.status === 'RUNNING') {
+    fetchLog()
+    fetchEpisodes()
+  }
+}
+
+// ── Episodes ─────────────────────────────────────────────────────────
+const episodes = ref([])
+const episodeSeed = ref(null)
+const epFilter = ref('all')
+const shownEpisodes = computed(() =>
+  epFilter.value === 'all' ? episodes.value : episodes.value.filter(e => e.status === epFilter.value))
+const epCount = (st) => episodes.value.filter(e => e.status === st).length
+
+async function fetchEpisodes() {
+  try {
+    const { data } = await getRunEpisodes(props.id)
+    episodes.value = data.episodes || []
+    episodeSeed.value = data.header?.seed ?? null
+  } catch { /* the table just stays hidden */ }
 }
 
 // ── Log tools ────────────────────────────────────────────────────────
@@ -423,9 +510,11 @@ async function doDelete() {
 async function load() {
   loading.value = true
   logText.value = ''
+  episodes.value = []
   followLog = true
   await fetchRun()
   fetchLog()
+  fetchEpisodes()
 }
 
 watch(() => props.id, load)

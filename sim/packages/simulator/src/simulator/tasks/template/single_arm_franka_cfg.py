@@ -1,4 +1,5 @@
 from dataclasses import MISSING
+from typing import Any
 
 import isaaclab.sim as sim_utils
 import torch
@@ -15,12 +16,14 @@ from isaaclab.sensors import FrameTransformerCfg, OffsetCfg, TiledCameraCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.datasets.episode_data import EpisodeData
 
+from leisaac.devices.action_process import preprocess_device_action as preprocess_device_action_common
 from leisaac.enhance.datasets.lerobot_dataset_handler import LeRobotDatasetCfg
 from leisaac.utils.env_utils import dynamic_reset_gripper_effort_limit_sim
 
 from simulator.assets.robots.franka import FRANKA_PANDA_CFG
 from simulator import FRANKA_JOINT_NAMES
-from simulator.utils.object_pose_recording import object_poses_from_episode
+from simulator.utils.control import FRANKA_JOINT_DAMPING, set_franka_joint_damping
+from simulator.utils.lerobot_recorder import object_positions_from_episode
 
 from . import mdp
 
@@ -177,8 +180,28 @@ class SingleArmFrankaTaskEnvCfg(ManagerBasedRLEnvCfg):
     robot_name: str = "franka_panda"
     default_feature_joint_names: list[str] = MISSING
     task_description: str = MISSING
+    teleop_target_frame: str = "panda_hand"
     tracked_object_names: list[str] = []
-    """Rigid objects recorded as ``object_pose.<name>`` dataset columns for data verification."""
+    """Randomized rigid objects, recorded as ``object_position.<name>`` dataset columns (factor object position of the Object Poses axis)."""
+    fixed_object_names: list[str] = []
+    """Rigid objects that start at the same pose in every episode. They get no dataset column and are not
+    verified; ``scripts/rollout.py`` logs their start position under ``fixed_objects`` for reference."""
+    recorded_light_names: list[str] = []
+    """Scene lights recorded as ``lighting.<name>`` = ``[intensity, color_temperature]`` dataset columns
+    (factor lighting of the Image Augmentations axis). Each is a scene entity of the task, such as ``rect_light``."""
+    object_references: dict[str, dict[str, str]] = {}
+    """Object -> the phrases the task text may use for it, ``{form: phrase}``, e.g.
+    ``{"fork": {"name": "fork", "color": "pink object"}}`` (STAR-Gen S-PROP, Object Properties: the
+    ``color`` form refers to the object by its color instead of its name; the object itself never
+    changes). Each listed object's color is recorded as an ``object_color.<name>`` dataset column, so
+    the verifier can check that it stays the same."""
+    reference_weights: dict[str, float] = {"name": 1.0}
+    """Form -> how often an episode's task text uses it, e.g. ``{"name": 0.5, "color": 0.5}``. One form
+    per episode, for every object (``choose_object_reference_forms``, added by the task)."""
+    task_description_template: str = ""
+    """Task text with one ``{object}`` field per object in ``object_references``, filled with the phrase of
+    the episode's form, e.g. ``"place the {fork} on the left ..."``. Empty: the task text is always
+    ``task_description``."""
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -190,6 +213,20 @@ class SingleArmFrankaTaskEnvCfg(ManagerBasedRLEnvCfg):
         self.sim.physx.friction_correlation_distance = 0.00625
         self.sim.render.enable_translucency = True
         self.default_feature_joint_names = [f"{joint_name}.pos" for joint_name in FRANKA_JOINT_NAMES]
+        if self.task_description_template:
+            # The text before the first reset, and for code that reads one fixed text: the most likely form.
+            self.task_description = self.reference_text(max(self.reference_weights, key=self.reference_weights.get))
+
+    def reference_text(self, form: str) -> str:
+        """The task text with every object referred to by its ``form`` phrase."""
+        return self.task_description_template.format(**{name: refs[form] for name, refs in self.object_references.items()})
+
+    def task_text(self, env, env_id: int = 0) -> str:
+        """The task text of the episode running in ``env_id``: the template in that episode's form."""
+        forms = getattr(env, "object_reference_forms", None)
+        if not self.task_description_template or not forms:
+            return self.task_description
+        return self.reference_text(forms[env_id])
 
     def use_joint_position_actions(self) -> None:
         """Set the action space and robot settings shared by data collection and rollout.
@@ -200,9 +237,10 @@ class SingleArmFrankaTaskEnvCfg(ManagerBasedRLEnvCfg):
         - ``arm_action``: absolute joint-position targets for the 7 arm joints;
         - ``gripper_action``: binary gripper command (>0 open, <0 close);
         - gravity disabled on the robot links;
+        - joint damping ``FRANKA_JOINT_DAMPING`` (10) on every arm and gripper joint, set in the actuator
+          configs (stiffness stays at the asset's 80 for the arm), so no control loop has to write it;
+        - a re-render after every reset, so the first observation never shows the previous episode;
         - per-step gripper effort limit update (when ``dynamic_reset_gripper_effort_limit`` is set).
-
-        The joint gains are the ``FRANKA_PANDA_CFG`` defaults (stiffness 80, damping 4).
         """
         self.actions.arm_action = mdp.JointPositionActionCfg(
             asset_name="robot",
@@ -217,11 +255,28 @@ class SingleArmFrankaTaskEnvCfg(ManagerBasedRLEnvCfg):
             close_command_expr={"panda_finger_joint.*": 0.0},
         )
         self.scene.robot.spawn.rigid_props.disable_gravity = True
+        set_franka_joint_damping(self.scene.robot, FRANKA_JOINT_DAMPING)
+        # Without this the first frame after a reset still shows the previous episode's lighting and object poses.
+        self.num_rerenders_on_reset = 5
         if self.dynamic_reset_gripper_effort_limit:
             # Runs inside env.step(), so every script gets the same gripper behavior without calling it by hand.
             self.events.gripper_effort_limit = EventTerm(
                 func=update_gripper_effort_limit, mode="interval", interval_range_s=(0.0, 0.0)
             )
+
+    def use_teleop_device(self, teleop_device) -> None:
+        """Deprecated alias of :meth:`use_joint_position_actions`, kept for the teleoperation scripts."""
+        if teleop_device not in ["keyboard", "gamepad"]:
+            raise ValueError(f"Franka teleoperation only supports keyboard/gamepad, got '{teleop_device}'.")
+        self.use_joint_position_actions()
+        self.task_type = teleop_device
+
+    def preprocess_device_action(self, action: dict[str, Any], teleop_device) -> torch.Tensor:
+        if action.get("keyboard") is not None or action.get("gamepad") is not None:
+            processed_action = torch.zeros(teleop_device.env.num_envs, 8, device=teleop_device.env.device)
+            processed_action[:, :] = action["joint_state"]
+            return processed_action
+        return preprocess_device_action_common(action, teleop_device)
 
     def build_lerobot_frame(self, episode_data: EpisodeData, dataset_cfg: LeRobotDatasetCfg) -> dict:
         obs_data = episode_data._data["obs"]
@@ -236,5 +291,5 @@ class SingleArmFrankaTaskEnvCfg(ManagerBasedRLEnvCfg):
                 continue
             camera_key = frame_key.split(".")[-1]
             frame[frame_key] = obs_data[camera_key][-1].cpu().numpy()
-        frame.update(object_poses_from_episode(episode_data, dataset_cfg.features))
+        frame.update(object_positions_from_episode(episode_data, dataset_cfg.features))
         return frame

@@ -68,7 +68,11 @@
             <div class="text-[10px] font-black text-gray-500 uppercase tracking-widest mb-1">Duration</div>
             <div class="text-white font-bold font-mono">{{ formatDuration(sub.duration_sec) }}</div>
           </div>
-          <div v-if="sub.status === 'QUEUED' && sub.queue_position">
+          <div v-if="sub.held_until">
+            <div class="text-[10px] font-black text-gray-500 uppercase tracking-widest mb-1">Private evaluation</div>
+            <div class="text-amber-300 font-bold text-sm">starts {{ formatLocal(sub.held_until) }}</div>
+          </div>
+          <div v-else-if="sub.status === 'QUEUED' && sub.queue_position">
             <div class="text-[10px] font-black text-gray-500 uppercase tracking-widest mb-1">Queue</div>
             <div class="text-brand-400 font-bold font-mono">#{{ sub.queue_position }}</div>
           </div>

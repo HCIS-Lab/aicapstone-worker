@@ -101,7 +101,7 @@ ranking.
 
 | Admin tab | What you can do |
 |---|---|
-| **Runs** | Upload a policy zip, pick the task, optionally override episodes / episode length for this run. Watch the queue, live progress and log; cancel, re-run, delete; replay the recorded video |
+| **Runs** | Upload a policy zip, pick the task, optionally override episodes / episode length for this run. Watch the queue, live progress and log; cancel, re-run, delete; replay the recorded video. A run's page also lists every episode's inputs (object positions, light, task text) and result |
 | **Groups** | The six default groups and their passwords (until you reset them or hide the list). Add groups (one per line; passwords generated or given, shown once), rename, change the assigned task or let a group choose, reset passwords, delete |
 | **Tasks** | The three default tasks as editable eval configs. Edit the `.py`, restore the repo version, delete, re-add a deleted default, or add your own (paste / upload a `.py`, start from a default, or enter any registered gym id). Each task can set its own episodes and episode length |
 | **Settings** | Episodes per eval, episode length, total timeout (0 = none), device, action-horizon override, submissions per group per 24 h (0 = unlimited), video recording on/off |
@@ -117,6 +117,12 @@ Precedence for a run: **run override > task override > Settings**.
 and the usual `train_config.json` / `policy_preprocessor.json` /
 `policy_postprocessor.json`, at the top level or inside one folder
 (e.g. `pretrained_model/`). The policy type is read from `config.json`.
+
+**Supported policies:** `act`, `diffusion`, `smolvla`, `groot`, `xvla` run in the main
+interpreter (transformers 4.57.6, same pins as the course project). `pi0` and `pi05` need the
+patched transformers 4.53.3, so they run in a separate venv (`/opt/lerobot-pi`) through the
+sidecar; both load the gated `google/paligemma-3b-pt-224`, so set `HF_TOKEN` to a token whose
+account has accepted its terms. `multi_task_dit` runs in the Python 3.12 venv.
 
 **Eval config `.py`:** anything `rollout.py --task=<file.py>` accepts — a
 module that registers an IsaacLab task. The defaults in `default_tasks/`
@@ -149,7 +155,7 @@ in front of it.
 | `EVAL_MODE` | `real` | `real` \| `mock` |
 | `WORKER_HOST_PORT` | auto-picked | Host port of the UI, first free in `8081..8181` |
 | `WORKER_CONTAINER_NAME` | `worker-agent-<port>` | Unique per worker on a host |
-| `HF_TOKEN` | *(empty)* | Optional HuggingFace read token for policy weight downloads |
+| `HF_TOKEN` | *(empty)* | HuggingFace read token for policy weight downloads. Required for `pi0` / `pi05` (gated PaliGemma) |
 
 Eval parameters (episodes, episode length, timeout, device, video) are
 **not** environment variables — they are edited in the UI's Settings tab
@@ -205,7 +211,7 @@ videos are kept in docker volumes and survive the update.
     ├── packages/simulator/    ← tasks, scenes, assets (pip-installed in the image)
     └── scripts/
         ├── rollout.py         ← Isaac Sim evaluation loop
-        └── policy_sidecar.py  ← lerobot ≥0.5 policies (Python 3.12 venv)
+        └── policy_sidecar.py  ← out-of-process policies: multi_task_dit (py3.12 venv), pi0/pi05 (patched-transformers venv)
 ```
 
 ### Changing the UI

@@ -3,8 +3,8 @@
     <!-- Header -->
     <div class="mb-10 flex flex-col md:flex-row md:items-end justify-between gap-6">
       <div>
-        <h1 class="text-5xl font-black text-white mb-3 tracking-tight">Tasks</h1>
-        <p class="text-gray-400 text-lg">What a checkpoint is evaluated on: the default tasks from the repo, edited or not, and your own</p>
+        <h1 class="text-5xl font-black text-white mb-3 tracking-tight">Tasks &amp; scoring scripts</h1>
+        <p class="text-gray-400 text-lg">Each task has a <b class="text-white">public</b> scoring script, and optionally a <b class="text-white">private</b> one for the private leaderboard</p>
       </div>
       <div class="flex items-center gap-4">
         <button @click="fetchTasks"
@@ -16,6 +16,56 @@
     </div>
 
     <div class="space-y-6">
+      <!-- Private script editor -->
+      <div v-if="priv" ref="privEl" class="glass-card p-6">
+        <h3 class="text-sm font-black text-white uppercase tracking-widest flex items-center gap-2">
+          <span class="w-2 h-2 rounded-full bg-amber-400"></span>
+          Private leaderboard script · {{ priv.name }}
+        </h3>
+        <p class="text-xs text-gray-500 mt-2 mb-4 max-w-2xl">
+          Used to score submissions that students send to the <b class="text-gray-300">private</b> leaderboard (each group can
+          submit there once). Usually the same task with different object positions, lighting or seed than the public one.
+          Saving here does not change the public script.
+        </p>
+        <div class="rounded-2xl border border-white/10 bg-surface-900 p-5 space-y-4">
+          <div class="flex items-center justify-between gap-3 flex-wrap">
+            <div class="flex gap-1 p-1 rounded-lg bg-white/5 border border-white/10">
+              <button v-for="k in KINDS" :key="k.value" @click="priv.kind = k.value"
+                      :class="['px-3 py-1.5 rounded-md text-[10px] font-black uppercase tracking-widest transition-all',
+                               priv.kind === k.value ? 'bg-brand-500 text-white' : 'text-gray-500 hover:text-white']">
+                {{ k.label }}
+              </button>
+            </div>
+            <div v-if="priv.kind === 'config'" class="flex gap-2 flex-wrap">
+              <button @click="privFromPublic"
+                      class="px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 text-[10px] font-black text-amber-300 uppercase tracking-widest hover:text-white">
+                Copy from public script
+              </button>
+              <label class="px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 text-[10px] font-black text-gray-300 uppercase tracking-widest hover:text-white cursor-pointer">
+                Load .py file
+                <input type="file" accept=".py,text/x-python" class="hidden" @change="loadPrivFile" />
+              </label>
+            </div>
+          </div>
+          <input v-if="priv.kind === 'builtin'" v-model="priv.gym_id" type="text" placeholder="registered gym id"
+                 class="w-full bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-white font-mono focus:border-brand-500 outline-none" />
+          <textarea v-else v-model="priv.content" spellcheck="false" rows="16"
+                    placeholder="# paste the private scoring script here, or copy the public one and edit it"
+                    class="w-full bg-surface-950 border border-white/10 rounded-xl px-4 py-3 text-xs text-gray-200 font-mono leading-relaxed focus:border-brand-500 outline-none"></textarea>
+          <div v-if="privError" class="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300 text-xs">{{ privError }}</div>
+          <div class="flex gap-2">
+            <button @click="savePriv" :disabled="privSaving"
+                    class="px-5 py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-xs font-black text-white uppercase tracking-widest">
+              {{ privSaving ? 'Saving…' : 'Save private script' }}
+            </button>
+            <button @click="priv = null"
+                    class="px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-black text-gray-300 uppercase tracking-widest hover:text-white">
+              Cancel
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- Editor -->
       <div v-if="editor" ref="editorEl" class="glass-card p-6">
         <div class="flex items-start justify-between gap-4 flex-wrap mb-6">
@@ -161,6 +211,19 @@
             <div class="bg-white/5 rounded-lg px-3 py-2 text-xs font-mono text-gray-300 mb-3 truncate">
               {{ t.kind === 'builtin' ? t.gym_id : `${t.name}_eval.py` }}
             </div>
+            <div class="flex items-center gap-2 mb-3 text-[10px]">
+              <span class="font-black text-gray-500 uppercase tracking-widest">Private leaderboard</span>
+              <span :class="['px-1.5 py-0.5 rounded font-black uppercase tracking-wider',
+                             t.has_private ? 'bg-amber-500/20 text-amber-300' : 'bg-white/5 text-gray-500']">
+                {{ t.has_private ? 'script set' : 'off' }}
+              </span>
+              <div class="ml-auto flex gap-3">
+                <button @click="openPriv(t)" class="text-amber-300 hover:text-amber-200 font-black uppercase tracking-widest">
+                  {{ t.has_private ? 'edit' : 'add script' }}
+                </button>
+                <button v-if="t.has_private" @click="removePriv(t)" class="text-red-400 hover:text-red-300 font-black uppercase tracking-widest">remove</button>
+              </div>
+            </div>
             <div class="flex items-center gap-2 flex-wrap text-[10px]">
               <span class="px-1.5 py-0.5 rounded font-black uppercase tracking-wider"
                     :class="t.overrides?.eval_rounds != null ? 'bg-amber-500/20 text-amber-300' : 'bg-white/5 text-gray-500'">
@@ -172,7 +235,7 @@
               </span>
               <span class="text-gray-600" v-if="t.updated_at">· updated {{ formatLocalCompact(t.updated_at) }}</span>
               <div class="ml-auto flex gap-3">
-                <button @click="editTask(t)" class="text-brand-400 hover:text-brand-300 font-black uppercase tracking-widest">edit</button>
+                <button @click="editTask(t)" class="text-brand-400 hover:text-brand-300 font-black uppercase tracking-widest">edit public</button>
                 <button @click="removeTask(t)" class="text-red-400 hover:text-red-300 font-black uppercase tracking-widest">delete</button>
               </div>
             </div>
@@ -196,7 +259,7 @@
 <script setup>
 import { ref, computed, onMounted, nextTick } from 'vue'
 import {
-  listTasks, getTask, saveTask, deleteTask, getSettings, listDefaultTasks, errorText,
+  listTasks, getTask, saveTask, deleteTask, savePrivateScript, deletePrivateScript, getSettings, listDefaultTasks, errorText,
 } from '../api'
 import { useUiStore } from '../stores/ui'
 import { formatLocalCompact } from '../utils/datetime'
@@ -340,6 +403,80 @@ async function removeTask(t) {
     await deleteTask(t.name)
     ui.toast(`Task "${t.name}" deleted`)
     if (editor.value?.name === t.name) editor.value = null
+    fetchTasks()
+  } catch (err) {
+    ui.toast(errorText(err), 'error')
+  }
+}
+
+// ── Private leaderboard script ─────────────────────────────────────
+const priv = ref(null)
+const privEl = ref(null)
+const privError = ref('')
+const privSaving = ref(false)
+
+async function openPriv(t) {
+  privError.value = ''
+  try {
+    const full = (await getTask(t.name)).data
+    priv.value = {
+      name: t.name,
+      kind: full.private_kind || 'config',
+      gym_id: full.private_gym_id || '',
+      content: full.private_content || '',
+      publicContent: full.content || '',
+    }
+    await nextTick()
+    privEl.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  } catch (err) {
+    ui.toast(errorText(err), 'error')
+  }
+}
+
+function privFromPublic() {
+  if (!priv.value.publicContent) {
+    ui.toast('The public script of this task is a gym id; nothing to copy', 'error')
+    return
+  }
+  priv.value.content = priv.value.publicContent
+}
+
+async function loadPrivFile(e) {
+  const f = e.target.files[0]
+  e.target.value = ''
+  if (f) priv.value.content = await f.text()
+}
+
+async function savePriv() {
+  const e = priv.value
+  privError.value = ''
+  privSaving.value = true
+  try {
+    await savePrivateScript(e.name, {
+      gym_id: e.kind === 'builtin' ? e.gym_id : null,
+      content: e.kind === 'builtin' ? null : e.content,
+    })
+    ui.toast(`Private script of "${e.name}" saved`)
+    priv.value = null
+    fetchTasks()
+  } catch (err) {
+    privError.value = errorText(err, 'Save failed')
+  } finally {
+    privSaving.value = false
+  }
+}
+
+async function removePriv(t) {
+  const ok = await ui.confirm({
+    title: `Remove the private leaderboard of "${t.name}"?`,
+    message: 'Students can no longer submit to it. Results of private runs already scored are kept.',
+    danger: true,
+    acceptLabel: 'Remove',
+  })
+  if (!ok) return
+  try {
+    await deletePrivateScript(t.name)
+    ui.toast('Private script removed')
     fetchTasks()
   } catch (err) {
     ui.toast(errorText(err), 'error')

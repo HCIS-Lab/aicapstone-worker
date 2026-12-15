@@ -120,6 +120,7 @@
                         :title="run.error_message || ''">
                     {{ run.status }}
                     <template v-if="run.status === 'QUEUED' && run.queue_position"> · #{{ run.queue_position }}</template>
+                    <template v-if="run.held_until"> · held until {{ formatLocalCompact(run.held_until) }}</template>
                   </span>
                   <div class="h-1 w-full bg-white/5 rounded-full overflow-hidden">
                     <div v-if="runProgress(run)"

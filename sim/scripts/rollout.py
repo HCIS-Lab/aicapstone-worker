@@ -78,9 +78,17 @@ parser.add_argument("--task", type=str, default=None, help="Name of the task.")
 parser.add_argument(
     "--step_hz", type=int, default=60, help="Environment stepping rate in Hz."
 )
-parser.add_argument("--seed", type=int, default=None, help="Seed of the environment.")
 parser.add_argument(
-    "--episode_length_s", type=float, default=60.0, help="Episode length in seconds."
+    "--seed",
+    type=int,
+    default=42,
+    help="Seed of the environment (object-position / lighting randomization). Fixed by default so every run is graded on the same episodes.",
+)
+parser.add_argument(
+    "--episode_length_s",
+    type=float,
+    default=None,
+    help="Episode timeout in seconds. Defaults to the task's episode_length_s (the graded value for eval files).",
 )
 parser.add_argument(
     "--eval_rounds",
@@ -96,6 +104,12 @@ parser.add_argument(
     type=str,
     default="lerobot-smolvla",
     help="Local LeRobot policy type. Use lerobot-, for example lerobot-smolvla.",
+)
+parser.add_argument(
+    "--episode_log",
+    type=str,
+    default="",
+    help="Write one JSON line per episode (start object poses, lighting, task text, outcome) to this path.",
 )
 parser.add_argument(
     "--policy_action_horizon",
@@ -667,7 +681,16 @@ class LeRobotSyncPolicy:
 # pins Python ==3.11). For these, inference runs in a sidecar venv and
 # we exchange observations / actions over stdin/stdout. Extend this set
 # whenever a new such policy type is added upstream.
-SIDECAR_POLICY_TYPES: set[str] = {"multi_task_dit"}
+SIDECAR_POLICY_TYPES: set[str] = {"multi_task_dit", "pi0", "pi05"}
+
+# Interpreter hosting each sidecar policy. multi_task_dit needs lerobot 0.5.1 (Python 3.12);
+# pi0 / pi05 need lerobot 0.4.4 with the patched transformers 4.53.3 (see Dockerfile.real).
+# LEROBOT_SIDECAR_PYTHON overrides every entry.
+SIDECAR_PYTHON: dict[str, str] = {
+    "multi_task_dit": "/opt/lerobot-py312/bin/python",
+    "pi0": "/opt/lerobot-pi/bin/python",
+    "pi05": "/opt/lerobot-pi/bin/python",
+}
 
 
 class LeRobotSidecarPolicy:
@@ -731,8 +754,8 @@ class LeRobotSidecarPolicy:
                 "names": ["height", "width", "channels"],
             }
 
-        sidecar_py = os.environ.get(
-            "LEROBOT_SIDECAR_PYTHON", "/opt/lerobot-py312/bin/python"
+        sidecar_py = os.environ.get("LEROBOT_SIDECAR_PYTHON") or SIDECAR_PYTHON.get(
+            policy_type, "/opt/lerobot-py312/bin/python"
         )
         sidecar_script = str(_Path(__file__).resolve().parent / "policy_sidecar.py")
         print(
@@ -908,6 +931,69 @@ def get_camera_infos(
     return camera_infos
 
 
+class EpisodeLog:
+    """Per-episode inputs and outcome as JSON Lines (see simulator.utils.rollout_log). Never raises:
+    a logging problem must not fail an evaluation."""
+
+    def __init__(self, path: str, env, env_cfg, task_id: str):
+        self.env, self.env_cfg, self.writer, self.factors = env, env_cfg, None, {}
+        if not path:
+            return
+        try:
+            from simulator.utils.rollout_log import RolloutLogWriter, asset_pose
+            self.writer = RolloutLogWriter(path, {
+                "task": task_id, "seed": args_cli.seed,
+                "episode_length_s": env_cfg.episode_length_s,
+                "robot_base": asset_pose(env.scene, "robot"),
+                "fixed_objects": {n: asset_pose(env.scene, n)
+                                  for n in getattr(env_cfg, "fixed_object_names", [])},
+            })
+        except Exception as exc:  # noqa: BLE001
+            print(f"[rollout] episode log disabled: {exc}", flush=True)
+
+    def capture(self) -> None:
+        """Inputs of the episode that starts now; call right after each reset."""
+        if self.writer is None:
+            return
+        try:
+            from simulator.utils.rollout_log import start_factors
+            with torch.inference_mode():
+                self.factors = start_factors(self.env.scene, self.env_cfg, [0])[0]
+        except Exception as exc:  # noqa: BLE001
+            print(f"[rollout] episode log: cannot read start state: {exc}", flush=True)
+            self.factors = {}
+
+    def write(self, index: int, status: str, instruction) -> None:
+        if self.writer is None:
+            return
+        try:
+            self.writer.write_episode(index, status, self.factors, instruction)
+            self.writer.flush()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[rollout] episode log write failed: {exc}", flush=True)
+
+    def close(self) -> None:
+        if self.writer is not None:
+            self.writer.close()
+
+
+def reset_rollout_round(env, episode_index: int):
+    """Reset with randomization factors keyed by the counted episode index.
+
+    Mirrors the course project's rollout.py: the reset events use
+    ``_rollout_episode_ids`` so each episode's object poses / lighting /
+    instruction depend only on (seed, episode_index), not on how fast the
+    previous episode finished. An env auto-reset inside env.step() restores the
+    current factors instead of consuming the next episode's.
+    """
+    env._rollout_episode_ids = [episode_index + i for i in range(env.num_envs)]
+    env._rollout_explicit_reset = True
+    try:
+        return env.reset()
+    finally:
+        env._rollout_explicit_reset = False
+
+
 def main():
     task_id = resolve_task(args_cli.task)
     args_cli.task = task_id
@@ -916,8 +1002,10 @@ def main():
     robot_name = getattr(env_cfg, "robot_name", None)
     policy_task_type = "franka_panda" if robot_name == "franka_panda" else task_type
     env_cfg.use_joint_position_actions()
-    env_cfg.seed = args_cli.seed if args_cli.seed is not None else int(time.time())
-    env_cfg.episode_length_s = args_cli.episode_length_s
+    env_cfg.seed = args_cli.seed
+    print(f"[rollout] seed = {env_cfg.seed}", flush=True)
+    if args_cli.episode_length_s is not None:
+        env_cfg.episode_length_s = args_cli.episode_length_s
 
     if args_cli.eval_rounds <= 0:
         if hasattr(env_cfg.terminations, "time_out"):
@@ -937,7 +1025,8 @@ def main():
     for _ in range(20):
         simulation_app.update()
     print("[rollout] resetting environment...", flush=True)
-    obs_dict, _ = env.reset()
+    with torch.inference_mode():
+        obs_dict, _ = reset_rollout_round(env, 0)
     print("[rollout] env.reset() returned", flush=True)
 
     # ── validate-only dry-load ──────────────────────────────────────
@@ -961,9 +1050,18 @@ def main():
     if not args_cli.policy_checkpoint_path:
         raise SystemExit("--policy_checkpoint_path is required unless --validate_only is set")
 
-    language_instruction = args_cli.policy_language_instruction
-    if language_instruction is None:
-        language_instruction = getattr(env_cfg, "task_description", None)
+    def instructions():
+        """Task text of the episode now running: --policy_language_instruction, else the env's
+        per-episode text (object referred to by name or by color), else the fixed description."""
+        if args_cli.policy_language_instruction is not None:
+            return args_cli.policy_language_instruction
+        if hasattr(env_cfg, "task_text"):
+            return env_cfg.task_text(env, 0)
+        return getattr(env_cfg, "task_description", None)
+
+    language_instruction = instructions()
+    episode_log = EpisodeLog(args_cli.episode_log, env, env_cfg, task_id)
+    episode_log.capture()
 
     policy_obs_dict = preprocess_obs_dict(obs_dict["policy"], language_instruction)
     camera_infos = get_camera_infos(env, policy_obs_dict)
@@ -1051,8 +1149,11 @@ def main():
             with torch.inference_mode():
                 if controller.reset_state:
                     controller.reset()
-                    obs_dict, _ = env.reset()
+                    episode_log.write(episode_count - 1, "aborted", language_instruction)
+                    obs_dict, _ = reset_rollout_round(env, episode_count)
                     policy.reset()
+                    language_instruction = instructions()
+                    episode_log.capture()
                     episode_count += 1
                     break
 
@@ -1150,14 +1251,24 @@ def main():
                         rate_limiter.sleep(env)
             if success:
                 print(f"[Evaluation] Episode {episode_count} is successful!")
+                episode_log.write(episode_count - 1, "succeeded", language_instruction)
                 episode_count += 1
                 success_count += 1
                 policy.reset()
+                with torch.inference_mode():
+                    obs_dict, _ = reset_rollout_round(env, episode_count - 1)
+                language_instruction = instructions()  # drawn by the explicit reset above
+                episode_log.capture()
                 break
             if time_out:
                 print(f"[Evaluation] Episode {episode_count} timed out!")
+                episode_log.write(episode_count - 1, "failed", language_instruction)
                 episode_count += 1
                 policy.reset()
+                with torch.inference_mode():
+                    obs_dict, _ = reset_rollout_round(env, episode_count - 1)
+                language_instruction = instructions()
+                episode_log.capture()
                 break
         print(
             f"[Evaluation] now success rate: {success_count / (episode_count - 1)} "
@@ -1169,6 +1280,7 @@ def main():
         f" [{success_count}/{max_episode_count}]"
     )
 
+    episode_log.close()
     if recorder:
         recorder.close()
 

@@ -9,6 +9,7 @@ Layout under `WORKER_STORAGE_ROOT`::
             task_config/             ← eval config .py for this run (removed after)
             eval_video.mp4           ← recorder output
             run.log                  ← rollout output
+            episodes.jsonl           ← per-episode inputs (object pose, lighting, instruction) + outcome
 """
 from __future__ import annotations
 
@@ -36,6 +37,10 @@ def extracted_dir_for(sid: int) -> Path:
 
 def video_path_for(sid: int) -> Path:
     return submission_dir(sid) / "eval_video.mp4"
+
+
+def episodes_path_for(sid: int) -> Path:
+    return submission_dir(sid) / "episodes.jsonl"
 
 
 def rm_submission_dir(sid: int) -> None:

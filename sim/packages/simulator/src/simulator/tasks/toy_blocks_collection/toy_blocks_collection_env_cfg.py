@@ -8,12 +8,17 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.sim.schemas import MassPropertiesCfg
 from isaaclab.utils import configclass
+from isaaclab.utils.math import quat_apply_inverse
 
 from leisaac.utils.domain_randomization import domain_randomization
 from leisaac.utils.general_assets import parse_usd_and_create_subassets
 from simulator import ASSETS_ROOT
 from simulator.assets.scenes.living_room import LIVING_ROOM_CFG, LIVING_ROOM_USD_PATH
-from simulator.utils.domain_randomization import randomize_light_conditions, randomize_objects_apart
+from simulator.utils.domain_randomization import (
+    randomize_light_conditions,
+    choose_object_reference_forms,
+    randomize_objects_apart,
+)
 
 from simulator.tasks.template.single_arm_franka_cfg import (
     SingleArmFrankaObservationsCfg,
@@ -40,6 +45,10 @@ class ToyBlocksCollectionSceneCfg(SingleArmFrankaTaskSceneCfg):
     """Scene configuration for the toy blocks collection task."""
 
     scene: AssetBaseCfg = LIVING_ROOM_CFG.replace(prim_path="{ENV_REGEX_NS}/Scene")
+
+    # RectLight baked into the scene USD (/root/RectLight), as in eval/; wrap the existing prim so it can be
+    # randomized and recorded (recorded_light_names).
+    rect_light: AssetBaseCfg = AssetBaseCfg(prim_path="{ENV_REGEX_NS}/Scene/RectLight")
 
     # Static table (no rigid body). Surface collider is convexHull -> objects rest flush.
     table: AssetBaseCfg = AssetBaseCfg(
@@ -88,7 +97,7 @@ class ToyBlocksCollectionSceneCfg(SingleArmFrankaTaskSceneCfg):
         prim_path="{ENV_REGEX_NS}/Scene/storage_box",
         init_state=RigidObjectCfg.InitialStateCfg(
             pos=(3.0, 0.8, 0.36348),
-            rot=(1.0, 0.0, 0.0, 0.0),
+            rot=(0.707, 0.0, 0.0, 0.707),
         ),
         spawn=sim_utils.UsdFileCfg(
             usd_path=str(LIVING_OBJECTS_ROOT / "Storage_Box" / "storage_box.usd"),
@@ -107,26 +116,23 @@ def toys_in_box(
     y_range: tuple[float, float],
     z_range: tuple[float, float],
 ) -> torch.Tensor:
-    """Termination: all blocks within (x,y,z)_range of storage_box."""
-    green_block: RigidObject = env.scene[green_block_cfg.name]
-    blue_block: RigidObject = env.scene[blue_block_cfg.name]
-    red_block: RigidObject = env.scene[red_block_cfg.name]
-    storage_box: RigidObject = env.scene[storage_box_cfg.name]
+    """Success: every block root within (x, y, z)_range of the storage box root, in the box's own frame.
 
-    green_block_pos = green_block.data.root_pos_w - env.scene.env_origins
-    blue_block_pos = blue_block.data.root_pos_w - env.scene.env_origins
-    red_block_pos = red_block.data.root_pos_w - env.scene.env_origins
-    storage_box_pos = storage_box.data.root_pos_w - env.scene.env_origins
+    The block offset from the box root is rotated into the box frame, so the ranges follow the box
+    when it is rotated (for example yawed by 90 degrees).
+    """
+    storage_box: RigidObject = env.scene[storage_box_cfg.name]
+    box_pos = storage_box.data.root_pos_w
+    box_quat = storage_box.data.root_quat_w
 
     done = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
 
-    for toy_pos in (green_block_pos, blue_block_pos, red_block_pos):
-        done = torch.logical_and(done, toy_pos[:, 0] < storage_box_pos[:, 0] + x_range[1])
-        done = torch.logical_and(done, toy_pos[:, 0] > storage_box_pos[:, 0] + x_range[0])
-        done = torch.logical_and(done, toy_pos[:, 1] < storage_box_pos[:, 1] + y_range[1])
-        done = torch.logical_and(done, toy_pos[:, 1] > storage_box_pos[:, 1] + y_range[0])
-        done = torch.logical_and(done, toy_pos[:, 2] < storage_box_pos[:, 2] + z_range[1])
-        done = torch.logical_and(done, toy_pos[:, 2] > storage_box_pos[:, 2] + z_range[0])
+    for block_cfg in (green_block_cfg, blue_block_cfg, red_block_cfg):
+        block: RigidObject = env.scene[block_cfg.name]
+        offset = quat_apply_inverse(box_quat, block.data.root_pos_w - box_pos)
+        for axis, (low, high) in enumerate((x_range, y_range, z_range)):
+            done = torch.logical_and(done, offset[:, axis] > low)
+            done = torch.logical_and(done, offset[:, axis] < high)
 
     return done
 
@@ -142,9 +148,12 @@ class TerminationsCfg(SingleArmFrankaTerminationsCfg):
             "blue_block_cfg": SceneEntityCfg("blue_block"),
             "red_block_cfg": SceneEntityCfg("red_block"),
             "storage_box_cfg": SceneEntityCfg("storage_box"),
-            "x_range": (-0.12, 0.12),
-            "y_range": (-0.12, 0.12),
-            "z_range": (-0.08, 0.08),
+            # Ranges in the storage box's own frame. Footprint relative to its root (measured: x -0.1525..0.1432,
+            # y -0.1059..0.1032, i.e. 0.296 m x 0.209 m), shrunk by 1 cm on every side so a block must be
+            # inside the walls. z: above the box root (box bottom) and below it + 11 cm (box is 0.109 m tall).
+            "x_range": (-0.1425, 0.1332),
+            "y_range": (-0.0959, 0.0932),
+            "z_range": (0.0, 0.11),
         },
     )
 
@@ -153,11 +162,23 @@ class TerminationsCfg(SingleArmFrankaTerminationsCfg):
 class ToyBlocksCollectionEnvCfg(SingleArmFrankaTaskEnvCfg):
     """Configuration for the toy blocks collection task environment."""
 
-    scene: ToyBlocksCollectionSceneCfg = ToyBlocksCollectionSceneCfg(env_spacing=8.0)
+    scene: ToyBlocksCollectionSceneCfg = ToyBlocksCollectionSceneCfg(env_spacing=15.0)  # kitchen is 12.1 m x 7.0 m; envs must not overlap
     observations: SingleArmFrankaObservationsCfg = SingleArmFrankaObservationsCfg()
     terminations: TerminationsCfg = TerminationsCfg()
-    task_description: str = "pick up the toys and place them into the storage box."
-    tracked_object_names: list[str] = ["green_block", "blue_block", "red_block", "storage_box"]
+    task_description: str = "pick up the bridge, the cylinder and the triangle and place them into the storage box."  # set from the template
+    tracked_object_names: list[str] = ["green_block", "blue_block", "red_block"]
+    fixed_object_names: list[str] = ["storage_box"]
+    recorded_light_names: list[str] = ["rect_light"]
+    # Object Properties axis (STAR-Gen S-PROP): how the task text refers to each object, {form: phrase}.
+    # The objects never change; only the words do. "name" refers by name, "color" by color only.
+    # reference_weights sets how often each form is used (one form per episode, for every object).
+    object_references: dict[str, dict[str, str]] = {
+        "green_block": {"name": "bridge", "color": "green object"},
+        "blue_block": {"name": "cylinder", "color": "blue object"},
+        "red_block": {"name": "triangle", "color": "red object"},
+    }
+    reference_weights: dict[str, float] = {"name": 0.99, "color": 0.01}
+    task_description_template: str = "pick up the {green_block}, the {blue_block} and the {red_block} and place them into the storage box."
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -213,6 +234,15 @@ class ToyBlocksCollectionEnvCfg(SingleArmFrankaTaskEnvCfg):
                     },
                     min_distance=0.08,
                 ),
-                randomize_light_conditions("light", textures=[], intensity_range=(1100, 1300)),
+                # The scene's RectLight, the light the evaluation files randomize. Choose the ranges your data
+                # should cover; the evaluation files use intensity 2500-8000 and 3000-6500 K.
+                randomize_light_conditions(
+                    "rect_light",
+                    intensity_range=(4500.0, 5500.0),
+                    color_variation=0.0,
+                    textures=[],
+                    color_temperature_range=(5300.0, 5900.0),
+                ),
+                choose_object_reference_forms(self.reference_weights),
             ],
         )

@@ -21,6 +21,7 @@ import ast
 import csv
 import hashlib
 import io
+import json
 import hmac
 import logging
 import re
@@ -45,7 +46,7 @@ from worker_agent.config import cfg
 from worker_agent.local_store import (
     DEFAULT_SETTINGS, OVERRIDE_KEYS, default_tasks, get_store,
 )
-from worker_agent.storage import submission_dir, video_path_for, zip_path_for
+from worker_agent.storage import episodes_path_for, submission_dir, video_path_for, zip_path_for
 
 log = logging.getLogger("worker.ui")
 
@@ -70,7 +71,7 @@ _GROUP_RUN_FIELDS = (
     "id", "task_name", "status", "phase", "episode", "episode_total",
     "success_rate", "policy_type", "duration_sec", "error_message",
     "created_at", "started_at", "finished_at", "zip_name", "zip_size",
-    "queue_position", "owner",
+    "queue_position", "held_until", "owner", "board",
 )
 
 
@@ -202,6 +203,26 @@ def _quota_window_start() -> str:
     return (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
 
 
+def _parse_iso(v) -> Optional[datetime]:
+    if not v:
+        return None
+    try:
+        d = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def _window(settings: Optional[dict] = None, board: str = "public") -> dict:
+    """Submission window of one leaderboard: state is 'open', 'before' or 'after'."""
+    s = settings or get_store().get_settings()
+    sk, ek = f"{board}_start", f"{board}_end"
+    start, end = _parse_iso(s.get(sk)), _parse_iso(s.get(ek))
+    now = datetime.now(timezone.utc)
+    state = "before" if start and now < start else "after" if end and now > end else "open"
+    return {"start": s.get(sk) or None, "end": s.get(ek) or None, "state": state}
+
+
 def _group_stats(user_id: int) -> dict:
     store = get_store()
     quota = int(store.get_settings().get("daily_quota") or 0)
@@ -217,7 +238,10 @@ def _group_stats(user_id: int) -> dict:
                 best, rank, total = e["success_rate"], e["rank"], len(board["rows"])
     return {"daily_quota": quota, "submissions_today": used,
             "remaining": None if quota == 0 else max(0, quota - used),
-            "best_score": best, "rank": rank, "total_groups": total}
+            "best_score": best, "rank": rank, "total_groups": total,
+            "window": _window(board="public"),
+            "windows": {"public": _window(board="public"), "private": _window(board="private")},
+            "private_used": store.private_used(user_id)}
 
 
 def _check_name(name: str) -> str:
@@ -254,6 +278,31 @@ class UserBody(BaseModel):
     assigned_task: Optional[str] = None
 
 
+def _clean_script(gym_id: Optional[str], content: Optional[str]) -> tuple:
+    """Validate a scoring script given as a gym id or .py source (exactly one)."""
+    gym_id = (gym_id or "").strip() or None
+    content = content if content and content.strip() else None
+    if bool(gym_id) == bool(content):
+        raise HTTPException(status_code=400,
+                            detail="give either a built-in gym id or an eval config .py")
+    if gym_id and not _GYM_RE.match(gym_id):
+        raise HTTPException(status_code=400, detail="invalid gym id")
+    if content:
+        if len(content.encode()) > _MAX_TASK_SRC:
+            raise HTTPException(status_code=413, detail="config larger than 1 MB")
+        try:
+            ast.parse(content)
+        except SyntaxError as exc:
+            raise HTTPException(status_code=400,
+                                detail=f"Python syntax error line {exc.lineno}: {exc.msg}")
+    return gym_id, content
+
+
+class ScriptBody(BaseModel):
+    gym_id: Optional[str] = None
+    content: Optional[str] = None
+
+
 class TaskBody(BaseModel):
     gym_id: Optional[str] = None
     content: Optional[str] = None
@@ -264,12 +313,19 @@ class TaskBody(BaseModel):
 def _with_file_flags(runs: list[dict]) -> list[dict]:
     """Add has_video / has_zip and, for QUEUED runs, the queue position
     (the run loop claims the lowest id first)."""
-    queued = sorted(r["id"] for r in get_store().list_runs() if r["status"] == "QUEUED")
+    store = get_store()
+    hold = store.private_hold_until()
+    held = lambda r: bool(hold and r["board"] == "private" and r["user_id"] is not None)
+    queued = sorted(r["id"] for r in store.list_runs()
+                    if r["status"] == "QUEUED" and not held(r))
+    hold_iso = hold.isoformat(timespec="seconds") if hold else None
     for run in runs:
         run["has_video"] = video_path_for(run["id"]).is_file()
         run["has_zip"] = zip_path_for(run["id"]).is_file()
+        is_held = run["status"] == "QUEUED" and held(run)
+        run["held_until"] = hold_iso if is_held else None
         run["queue_position"] = (queued.index(run["id"]) + 1
-                                 if run["status"] == "QUEUED" else None)
+                                 if run["status"] == "QUEUED" and not is_held else None)
     return runs
 
 
@@ -350,8 +406,10 @@ def build_router() -> APIRouter:
         return _group_stats(user.user_id)
 
     @r.get("/api/leaderboard")
-    def leaderboard(user: Principal = Depends(current_user)):
-        boards = get_store().leaderboard()
+    def leaderboard(board: str = "public", user: Principal = Depends(current_user)):
+        if board not in ("public", "private"):
+            raise HTTPException(status_code=400, detail="board: public or private")
+        boards = get_store().leaderboard(board)
         for b in boards:
             for e in b["rows"]:
                 # Groups open only their own runs.
@@ -479,14 +537,28 @@ def build_router() -> APIRouter:
                 clean[k] = str(v)
             elif k == "action_horizon" and v in (None, ""):
                 clean[k] = None
+            elif k in ("public_start", "public_end", "private_start", "private_end"):
+                if v in (None, ""):
+                    clean[k] = None
+                else:
+                    d = _parse_iso(v)
+                    if d is None:
+                        raise HTTPException(status_code=400, detail=f"{k}: not a date/time")
+                    clean[k] = d.astimezone(timezone.utc).isoformat(timespec="seconds")
             else:
                 try:
                     num = float(v)
                 except (TypeError, ValueError):
                     raise HTTPException(status_code=400, detail=f"{k} must be a number")
-                if num < 0 or (num == 0 and k not in ("timeout_sec", "daily_quota")):
+                if num < 0 or (num == 0 and k not in ("timeout_sec", "daily_quota", "episode_length_s")):
                     raise HTTPException(status_code=400, detail=f"{k} out of range")
                 clean[k] = num if k == "episode_length_s" else int(num)
+        merged = {**get_store().get_settings(), **clean}
+        for board in ("public", "private"):
+            a, b = _parse_iso(merged.get(f"{board}_start")), _parse_iso(merged.get(f"{board}_end"))
+            if a and b and b <= a:
+                raise HTTPException(status_code=400,
+                                    detail=f"{board} leaderboard: end must be after the start")
         return get_store().put_settings(clean)
 
     # ── Tasks ────────────────────────────────────────────────────────
@@ -494,7 +566,7 @@ def build_router() -> APIRouter:
     def list_tasks(user: Principal = Depends(current_user)):
         tasks = get_store().list_tasks()
         if not user.is_admin:
-            tasks = [{k: t[k] for k in ("name", "description", "kind")} for t in tasks]
+            tasks = [{k: t[k] for k in ("name", "description", "kind", "has_private")} for t in tasks]
         return tasks
 
     @r.get("/api/default-tasks", dependencies=auth)
@@ -512,24 +584,25 @@ def build_router() -> APIRouter:
     @r.put("/api/tasks/{name}", dependencies=auth)
     def put_task(name: str, body: TaskBody):
         _check_name(name)
-        gym_id = (body.gym_id or "").strip() or None
-        content = body.content if body.content and body.content.strip() else None
-        if bool(gym_id) == bool(content):
-            raise HTTPException(status_code=400,
-                                detail="give either a built-in gym id or an eval config .py")
-        if gym_id and not _GYM_RE.match(gym_id):
-            raise HTTPException(status_code=400, detail="invalid gym id")
-        if content:
-            if len(content.encode()) > _MAX_TASK_SRC:
-                raise HTTPException(status_code=413, detail="config larger than 1 MB")
-            try:
-                ast.parse(content)
-            except SyntaxError as exc:
-                raise HTTPException(status_code=400,
-                                    detail=f"Python syntax error line {exc.lineno}: {exc.msg}")
+        gym_id, content = _clean_script(body.gym_id, body.content)
         return get_store().put_task(name, gym_id=gym_id, content=content,
                                     description=body.description,
                                     overrides=_clean_overrides(body.overrides))
+
+    @r.put("/api/tasks/{name}/private", dependencies=auth)
+    def put_private(name: str, body: ScriptBody):
+        """Add or replace the scoring script of the task's private leaderboard."""
+        if get_store().get_task(name) is None:
+            raise HTTPException(status_code=404, detail="no such task")
+        gym_id, content = _clean_script(body.gym_id, body.content)
+        return get_store().put_private_script(name, gym_id=gym_id, content=content)
+
+    @r.delete("/api/tasks/{name}/private", dependencies=auth)
+    def delete_private(name: str):
+        """Remove the private leaderboard of a task (finished private runs keep their results)."""
+        if get_store().get_task(name) is None:
+            raise HTTPException(status_code=404, detail="no such task")
+        return get_store().put_private_script(name, gym_id=None, content=None)
 
     @r.delete("/api/tasks/{name}", dependencies=auth)
     def delete_task(name: str):
@@ -566,11 +639,18 @@ def build_router() -> APIRouter:
         label: str = Form(""),
         eval_rounds: str = Form(""),
         episode_length_s: str = Form(""),
+        board: str = Form("public"),
         user: Principal = Depends(current_user),
     ):
         store = get_store()
-        if store.get_task(task_name) is None:
+        task = store.get_task(task_name)
+        if task is None:
             raise HTTPException(status_code=400, detail=f"unknown task '{task_name}'")
+        if board not in ("public", "private"):
+            raise HTTPException(status_code=400, detail="board: public or private")
+        if board == "private" and not task["has_private"]:
+            raise HTTPException(status_code=400,
+                                detail=f"'{task_name}' has no private leaderboard")
         if user.is_admin:
             overrides = _clean_overrides({"eval_rounds": eval_rounds,
                                           "episode_length_s": episode_length_s})
@@ -581,14 +661,25 @@ def build_router() -> APIRouter:
             if u["assigned_task"] and task_name != u["assigned_task"]:
                 raise HTTPException(status_code=403,
                                     detail=f"your group is assigned to '{u['assigned_task']}'")
+            win = _window(board=board)
+            if win["state"] != "open":
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"the {board} leaderboard is not open yet" if win["state"] == "before"
+                    else f"the {board} leaderboard submission period has ended")
+            if board == "private" and task_name in store.private_used(user.user_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail="your group has already used its one private submission for this task")
             stats = _group_stats(user.user_id)
-            if stats["remaining"] == 0:
+            # The daily quota is for public submissions; private has its own one-shot limit.
+            if board == "public" and stats["remaining"] == 0:
                 raise HTTPException(status_code=429,
                                     detail=f"daily quota used ({stats['daily_quota']} per 24 h)")
             overrides, label = {}, ""  # groups can't change how they are graded
         rid = store.create_run(task_name=task_name, label=label.strip() or None,
                                overrides=overrides, user_id=user.user_id,
-                               owner=user.username)
+                               owner=user.username, board=board)
         # Not claimable until the zip is in place.
         store.update_run(rid, status="UPLOADING")
         tmp = submission_dir(rid) / "pretrained_model.zip.part"
@@ -627,6 +718,25 @@ def build_router() -> APIRouter:
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
         return PlainTextResponse("\n".join(lines[-max(1, min(tail, 5000)):]))
 
+    @r.get("/api/runs/{rid}/episodes", dependencies=auth)
+    def run_episodes(rid: int):
+        """Per-episode inputs written by rollout.py: start object positions, lighting,
+        task text, and the outcome. Empty while the run has not started evaluating."""
+        _run_or_404(rid)
+        p = episodes_path_for(rid)
+        header, episodes = {}, []
+        if p.is_file():
+            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue  # a half-written last line while the run is going
+                if rec.get("type") == "header":
+                    header = rec
+                elif rec.get("type") == "episode":
+                    episodes.append(rec)
+        return {"header": header, "episodes": episodes}
+
     @r.get("/api/runs/{rid}/video", dependencies=auth)
     def run_video(rid: int):
         _run_or_404(rid)
@@ -643,6 +753,7 @@ def build_router() -> APIRouter:
         if not zip_path_for(rid).is_file():
             raise HTTPException(status_code=410, detail="policy zip is gone")
         video_path_for(rid).unlink(missing_ok=True)
+        episodes_path_for(rid).unlink(missing_ok=True)
         get_store().update_run(rid, status="QUEUED", phase=None, error_message=None,
                                success_rate=None, finished_at=None)
         return get_store().get_run(rid)

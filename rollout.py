@@ -11,6 +11,7 @@ Two modes:
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
@@ -29,7 +30,7 @@ from typing import Optional
 
 from worker_agent.config import cfg
 from worker_agent.storage import (
-    extracted_dir_for, submission_dir, video_path_for, zip_path_for,
+    episodes_path_for, extracted_dir_for, submission_dir, video_path_for, zip_path_for,
 )
 
 log = logging.getLogger("worker.rollout")
@@ -77,6 +78,10 @@ def _mock_rollout(sid: int, on_progress=None) -> RolloutResult:
     total_eps = 30
     episodes = []
     ok = 0
+    # Fake per-episode inputs in the same format rollout.py writes, so the admin
+    # Episodes table can be tried without a GPU.
+    elog = episodes_path_for(sid).open("w", encoding="utf-8")
+    elog.write(json.dumps({"type": "header", "version": 1, "task": "mock", "seed": 42}) + "\n")
     if on_progress:
         try: on_progress(phase="staging", message="[mock] warming up")
         except Exception: pass
@@ -86,6 +91,20 @@ def _mock_rollout(sid: int, on_progress=None) -> RolloutResult:
         time.sleep(0.06)
         success = rng.random() < 0.75
         episodes.append({"episode_id": i, "success": success})
+        form = rng.choice(["name", "color"])
+        elog.write(json.dumps({
+            "type": "episode", "episode": i,
+            "status": "succeeded" if success else "failed",
+            "factors": {
+                "object_position": {
+                    "blue_cup": [round(rng.uniform(-0.1, 0.1), 4), round(rng.uniform(-0.1, 0.1), 4), 0.05],
+                    "pink_cup": [round(rng.uniform(-0.1, 0.1), 4), round(rng.uniform(-0.1, 0.1), 4), 0.05]},
+                "lighting": {"rect_light": [round(rng.uniform(2500, 8000), 1),
+                                            round(rng.uniform(3000, 6500), 1)]}},
+            "instruction": ("pick up the blue cup and place it on the pink cup." if form == "name"
+                            else "pick up the blue object and place it on the pink object."),
+        }) + "\n")
+        elog.flush()
         if success:
             ok += 1
         if on_progress and (i % 3 == 2 or i == total_eps - 1):
@@ -98,6 +117,7 @@ def _mock_rollout(sid: int, on_progress=None) -> RolloutResult:
                 )
             except Exception:
                 pass
+    elog.close()
     rate = round(ok / total_eps, 4)
     if on_progress:
         try: on_progress(phase="cleanup", message=f"[mock] final rate {rate:.3f}")
@@ -169,9 +189,13 @@ def _resolve_action_horizon(policy_type: str, extracted: Path) -> int:
         except Exception:
             continue
         if isinstance(blob, dict):
-            v = blob.get("n_action_steps")
-            if isinstance(v, int) and v > 0:
-                return v
+            # LeRobot's train_config.json nests the policy config under "policy";
+            # config.json holds it at the top level.
+            pol = blob.get("policy")
+            for src in (pol if isinstance(pol, dict) else None, blob):
+                v = src.get("n_action_steps") if src else None
+                if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                    return v
     return _ACTION_HORIZON_DEFAULTS.get(policy_type, 1)
 
 
@@ -257,10 +281,11 @@ def _real_rollout(sid: int, task_name: str, task_config: dict, settings: dict,
     action_horizon = _resolve_action_horizon(policy_type, extracted)
     # `settings` = the UI's Settings, already merged with task / run overrides.
     eval_rounds = _setting_int(settings, "eval_rounds") or 50
+    # 0 / unset = the task's own graded episode length (course-project parity).
     try:
-        episode_length_s = float(settings.get("episode_length_s") or 60)
+        episode_length_s = float(settings.get("episode_length_s") or 0)
     except (TypeError, ValueError):
-        episode_length_s = 60.0
+        episode_length_s = 0.0
     action_horizon = _setting_int(settings, "action_horizon") or action_horizon
     device = settings.get("device") or "cuda:0"
     record_video = settings.get("record_video", True)
@@ -277,7 +302,8 @@ def _real_rollout(sid: int, task_name: str, task_config: dict, settings: dict,
         f'--headless '
         f'--enable_cameras '
         f'--eval_rounds={int(eval_rounds)} '
-        f'--episode_length_s={episode_length_s:g} '
+        f'--episode_log={q(str(episodes_path_for(sid)))} '
+        + (f'--episode_length_s={episode_length_s:g} ' if episode_length_s > 0 else '')
     )
     if record_video:
         # Side-by-side wrist+front MP4, replayed from the UI.

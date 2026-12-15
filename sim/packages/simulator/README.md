@@ -1,15 +1,14 @@
 # simulator (physicalai)
 
-Physical AI-specific simulator config layer built on top of the upstream `leisaac` package.
+Project-specific simulator layer on top of the upstream `leisaac` package: the
+three task configurations, the shared single-arm Franka template, randomization
+events, scene assets, the state machines (`simulator.datagen.state_machine`),
+the keyboard device (`simulator.devices`), the LeRobot recorder used for
+every dataset (`simulator.utils.lerobot_recorder`), which adds the
+verification columns (`object_position.*`, `lighting.*`, `object_color.*`, read
+from the scene by `simulator.utils.scene_factors`), and the rollout log
+(`simulator.utils.rollout_log`).
 
-Contents:
-
-- `src/simulator/tasks/template/single_arm_franka_cfg.py` — shared single-arm Franka base config
-  (scene, cameras, observations, `use_joint_position_actions()`, LeRobot frame builder)
-- `src/simulator/tasks/cup_stacking/` — `HCIS-CupStacking-SingleArm-v0`
-- `src/simulator/tasks/cutlery_arrangement/` — `HCIS-CutleryArrangement-SingleArm-v0`
-- `src/simulator/tasks/toy_blocks_collection/` — `HCIS-ToyBlocksCollection-SingleArm-v0`
-- `src/simulator/tasks/external.py` — resolves `--task` given as a gym id, a `.py` file, or `module:Class`
-- `src/simulator/utils/domain_randomization.py` — reset events for object poses and lighting
-- `src/simulator/utils/object_pose_recording.py` — LeRobot recorder that also writes `object_pose.<name>` columns
-- `assets/` — scene and object USDs
+- Repository layout and setup: [Getting Started](../../docs/getting_started.md#36-repository-layout)
+- Data-collection methods, task settings, and the recorder: [Data Collection](../../docs/data_collection.md)
+- Writing and registering a new task: [Adding a New Task](../../docs/adding_new_task.md)

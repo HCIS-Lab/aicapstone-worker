@@ -117,7 +117,7 @@ RUN python -m pip install --upgrade pip \
         flatdict==4.0.0 \
         huggingface-hub==0.35.3 \
         transformers==4.57.6 \
-        num2words==0.5.13
+        num2words==0.5.14
 
 # IsaacLab, pinned to the commit the simulator is developed against.
 ARG ISAACLAB_COMMIT=4df6560e187f2cc66685b41b21b259f4485d0c22
@@ -163,6 +163,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && /opt/lerobot-py312/bin/pip install \
         "lerobot[multi_task_dit]==0.5.1"
 
+# ── Sidecar venv for pi0 / pi05 ──────────────────────────────────────────────
+# pi0 / pi05 need the patched transformers 4.53.3 (huggingface/transformers branch
+# fix/lerobot_openpi), which cannot coexist with transformers 4.57.6 that groot,
+# xvla and smolvla use in the main interpreter. Same lerobot 0.4.4 and torch 2.7 as
+# the course project's ~/venv_pi; driven through scripts/policy_sidecar.py like the
+# py312 venv above. Both pi models load google/paligemma-3b-pt-224, a gated model:
+# the HF account behind HF_TOKEN must have accepted its terms.
+RUN python -m venv /opt/lerobot-pi \
+    && /opt/lerobot-pi/bin/pip install --upgrade pip \
+    && /opt/lerobot-pi/bin/pip install \
+        torch==2.7.0 \
+        torchvision==0.22.0 \
+        --index-url https://download.pytorch.org/whl/cu128 \
+    && /opt/lerobot-pi/bin/pip install \
+        torchcodec==0.5 \
+        lerobot==0.4.4 \
+        "transformers @ git+https://github.com/huggingface/transformers.git@fix/lerobot_openpi" \
+    && /opt/lerobot-pi/bin/python -c "import transformers, lerobot; assert transformers.__version__.startswith('4.53'), transformers.__version__"
+
 COPY sim/packages/simulator /workspace/aicapstone/packages/simulator
 
 RUN python -m pip install --upgrade \
@@ -189,6 +208,22 @@ RUN printf "numpy==1.26.0\npyarrow==21.0.0\npandas==3.0.6\ndatasets==4.8.5\n" > 
 RUN python -m pip install --upgrade pip==26.0.1 \
     && python -m pip install --no-deps numpy==1.26.0 \
     && python -c "import numpy, pyarrow, pandas, datasets; assert numpy.__version__ == '1.26.0', numpy.__version__"
+
+# GR00T policy (lerobot[groot] without its flash-attn source build; same pins as the course
+# project's requirements-sim.txt). Without peft the Eagle backbone fails to import and every
+# GR00T submission dies while loading the policy. --no-deps keeps numpy 1.26 / torch 2.7.
+RUN python -m pip install --no-deps \
+        peft==0.22.0 \
+        timm==1.0.31 \
+        dm-tree==0.1.10 \
+        decord==0.6.0 \
+        num2words==0.5.14 \
+        tokenizers==0.22.2 \
+        absl-py==2.5.1 \
+        wrapt==2.5.2 \
+        docopt==0.6.2 \
+        "flash_attn @ https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post2/flash_attn-2.8.3.post2%2Bcu12torch2.7cxx11abiTRUE-cp311-cp311-linux_x86_64.whl" \
+    && python -c "import peft, timm, tree, decord, flash_attn; print('groot deps ok')"
 
 # The simulator install can drag in cuda-bindings[all] → cuda-toolkit 13 and the
 # CUDA 13 nvidia-* wheels. They share nvidia/<lib>/lib with torch's cu12 wheels and

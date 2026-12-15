@@ -40,10 +40,12 @@ def cancel(rid: int) -> bool:
     return True
 
 
-def _task_config(task: dict) -> dict:
-    if task.get("gym_id"):
-        return {"gym_id": task["gym_id"]}
-    content = task.get("content") or ""
+def _task_config(task: dict, board: str = "public") -> dict:
+    """Scoring script of the board the run was submitted to."""
+    pre = "private_" if board == "private" else ""
+    if task.get(pre + "gym_id"):
+        return {"gym_id": task[pre + "gym_id"]}
+    content = task.get(pre + "content") or ""
     return {
         "filename": f"{task['name']}_eval.py",
         "sha256": hashlib.sha256(content.encode()).hexdigest(),
@@ -74,7 +76,7 @@ def _run_one(run: dict) -> None:
 
     try:
         result = run_rollout(
-            rid, task["name"], _task_config(task), settings,
+            rid, task["name"], _task_config(task, run.get("board") or "public"), settings,
             on_progress=_on_progress, cancel_event=_cancel,
         )
         if result.error_log:

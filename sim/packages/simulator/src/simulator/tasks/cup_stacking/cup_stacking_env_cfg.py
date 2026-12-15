@@ -13,7 +13,11 @@ from leisaac.utils.general_assets import parse_usd_and_create_subassets
 from leisaac.utils.domain_randomization import domain_randomization
 from simulator import ASSETS_ROOT
 from simulator.assets.scenes.kitchen import KITCHEN_CFG, KITCHEN_USD_PATH
-from simulator.utils.domain_randomization import randomize_light_conditions, randomize_objects_apart
+from simulator.utils.domain_randomization import (
+    randomize_light_conditions,
+    choose_object_reference_forms,
+    randomize_objects_apart,
+)
 
 from simulator.tasks.template.single_arm_franka_cfg import (
     SingleArmFrankaObservationsCfg,
@@ -30,6 +34,10 @@ class CupStackingSceneCfg(SingleArmFrankaTaskSceneCfg):
     """Scene configuration for the custom task."""
 
     scene: AssetBaseCfg = KITCHEN_CFG.replace(prim_path="{ENV_REGEX_NS}/Scene")
+    # RectLight baked into the scene USD (/root/RectLight), as in eval/; wrap the existing prim so it can be
+    # randomized and recorded (recorded_light_names).
+    rect_light: AssetBaseCfg = AssetBaseCfg(prim_path="{ENV_REGEX_NS}/Scene/RectLight")
+
     blue_cup: RigidObjectCfg = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/Scene/blue_cup",
         spawn=sim_utils.UsdFileCfg(
@@ -53,23 +61,18 @@ def blue_cup_on_top_pink_cup(
     env,
     blue_cup_cfg: SceneEntityCfg,
     pink_cup_cfg: SceneEntityCfg,
-    x_range: tuple[float, float],
-    y_range: tuple[float, float],
-    height_threshold: float,
+    xy_tolerance: float,
+    z_range: tuple[float, float],
 ) -> torch.Tensor:
-    """Termination condition for the cup stacking task."""
+    """Success: blue cup centred on the pink cup within ``xy_tolerance`` in x and y, and its root
+    ``z_range`` above the pink cup's root."""
     blue_cup: RigidObject = env.scene[blue_cup_cfg.name]
     pink_cup: RigidObject = env.scene[pink_cup_cfg.name]
 
-    blue_cup_pos = blue_cup.data.root_pos_w - env.scene.env_origins
-    pink_cup_pos = pink_cup.data.root_pos_w - env.scene.env_origins
-
-    done = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
-    done = torch.logical_and(done, blue_cup_pos[:, 0] < pink_cup_pos[:, 0] + x_range[1])
-    done = torch.logical_and(done, blue_cup_pos[:, 0] > pink_cup_pos[:, 0] + x_range[0])
-    done = torch.logical_and(done, blue_cup_pos[:, 1] < pink_cup_pos[:, 1] + y_range[1])
-    done = torch.logical_and(done, blue_cup_pos[:, 1] > pink_cup_pos[:, 1] + y_range[0])
-    done = torch.logical_and(done, blue_cup_pos[:, 2] > pink_cup_pos[:, 2] + height_threshold)
+    offset = blue_cup.data.root_pos_w - pink_cup.data.root_pos_w
+    done = torch.all(torch.abs(offset[:, :2]) <= xy_tolerance, dim=1)
+    done = torch.logical_and(done, offset[:, 2] >= z_range[0])
+    done = torch.logical_and(done, offset[:, 2] <= z_range[1])
     return done
 
 
@@ -82,9 +85,8 @@ class TerminationsCfg(SingleArmFrankaTerminationsCfg):
         params={
             "blue_cup_cfg": SceneEntityCfg("blue_cup"),
             "pink_cup_cfg": SceneEntityCfg("pink_cup"),
-            "x_range": (-0.05, 0.05),
-            "y_range": (-0.05, 0.05),
-            "height_threshold": 0.10,
+            "xy_tolerance": 0.02,
+            "z_range": (0.08, 0.10),
         },
     )
 
@@ -93,11 +95,21 @@ class TerminationsCfg(SingleArmFrankaTerminationsCfg):
 class CupStackingEnvCfg(SingleArmFrankaTaskEnvCfg):
     """Configuration for the custom task environment."""
 
-    scene: CupStackingSceneCfg = CupStackingSceneCfg(env_spacing=8.0)
+    scene: CupStackingSceneCfg = CupStackingSceneCfg(env_spacing=15.0)  # kitchen is 12.1 m x 7.0 m; envs must not overlap
     observations: SingleArmFrankaObservationsCfg = SingleArmFrankaObservationsCfg()
     terminations: TerminationsCfg = TerminationsCfg()
-    task_description: str = "pick up the blue cup and place it on the pink cup."
+    task_description: str = "pick up the blue cup and place it on the pink cup."  # set from the template
     tracked_object_names: list[str] = ["blue_cup", "pink_cup"]
+    recorded_light_names: list[str] = ["rect_light"]
+    # Object Properties axis (STAR-Gen S-PROP): how the task text refers to each object, {form: phrase}.
+    # The objects never change; only the words do. "name" refers by name, "color" by color only.
+    # reference_weights sets how often each form is used (one form per episode, for every object).
+    object_references: dict[str, dict[str, str]] = {
+        "blue_cup": {"name": "blue cup", "color": "blue object"},
+        "pink_cup": {"name": "pink cup", "color": "pink object"},
+    }
+    reference_weights: dict[str, float] = {"name": 0.99, "color": 0.01}
+    task_description_template: str = "pick up the {blue_cup} and place it on the {pink_cup}."
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -157,6 +169,15 @@ class CupStackingEnvCfg(SingleArmFrankaTaskEnvCfg):
                     },
                     min_distance=0.11,
                 ),
-                randomize_light_conditions("light", textures=[], intensity_range=(1100, 1300)),
+                # The scene's RectLight, the light the evaluation files randomize. Choose the ranges your data
+                # should cover; the evaluation files use intensity 2500-8000 and 3000-6500 K.
+                randomize_light_conditions(
+                    "rect_light",
+                    intensity_range=(4500.0, 5500.0),
+                    color_variation=0.0,
+                    textures=[],
+                    color_temperature_range=(5300.0, 5900.0),
+                ),
+                choose_object_reference_forms(self.reference_weights),
             ],
         )

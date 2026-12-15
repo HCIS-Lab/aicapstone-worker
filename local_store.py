@@ -21,12 +21,17 @@ from worker_agent.config import cfg
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "eval_rounds": 50,
-    "episode_length_s": 60,
+    "episode_length_s": 0,       # 0 = the task's own graded length
     "timeout_sec": 18000,      # 0 = no total-time limit
     "device": "cuda:0",
     "record_video": True,
     "action_horizon": None,    # None = from the checkpoint / per-policy default
     "daily_quota": 3,          # submissions per group per 24 h; 0 = unlimited
+    # Submission windows, one per leaderboard. ISO UTC; None = no limit on that side.
+    "public_start": None,      # groups may submit to the public board from here ...
+    "public_end": None,        # ... until here (public cutoff)
+    "private_start": None,     # private board opens here ...
+    "private_end": None,       # ... and closes here
 }
 
 # Eval configs that ship in the repo (default_tasks/<name>.py). They are
@@ -72,7 +77,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     content     TEXT,              -- eval config .py source
     description TEXT,
     overrides   TEXT NOT NULL DEFAULT '{}',
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    private_gym_id  TEXT,          -- scoring script of the private leaderboard
+    private_content TEXT           -- (both NULL = task has no private board)
 );
 CREATE TABLE IF NOT EXISTS users (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,6 +93,7 @@ CREATE TABLE IF NOT EXISTS runs (
     user_id       INTEGER,         -- NULL = submitted by the admin
     owner         TEXT,            -- username at submit time (kept if the user is deleted)
     label         TEXT,
+    board         TEXT NOT NULL DEFAULT 'public',   -- public / private leaderboard
     task_name     TEXT NOT NULL,
     status        TEXT NOT NULL,   -- UPLOADING / QUEUED / RUNNING / FINISHED / FAILED
     overrides     TEXT NOT NULL DEFAULT '{}',
@@ -123,6 +131,12 @@ class LocalStore:
             for col, typ in (("user_id", "INTEGER"), ("owner", "TEXT")):
                 if col not in cols:
                     self._db.execute(f"ALTER TABLE runs ADD COLUMN {col} {typ}")
+            for tbl, col, typ in (("runs", "board", "TEXT NOT NULL DEFAULT 'public'"),
+                                  ("tasks", "private_gym_id", "TEXT"),
+                                  ("tasks", "private_content", "TEXT")):
+                have = {r[1] for r in self._db.execute(f"PRAGMA table_info({tbl})")}
+                if col not in have:
+                    self._db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {typ}")
             # A run can't still be going after a restart; its Isaac Sim
             # process (or upload) died with the old container.
             self._db.execute(
@@ -165,9 +179,16 @@ class LocalStore:
     # ── Settings ─────────────────────────────────────────────────────
     def get_settings(self) -> dict:
         out = dict(DEFAULT_SETTINGS)
+        legacy = {}
         for row in self._q("SELECT key, value FROM settings"):
             if row["key"] in out:
                 out[row["key"]] = json.loads(row["value"])
+            elif row["key"] in ("submit_start", "submit_end"):
+                legacy[row["key"]] = json.loads(row["value"])
+        # The old single submission window was the public one.
+        for old, new in (("submit_start", "public_start"), ("submit_end", "public_end")):
+            if out[new] is None and legacy.get(old):
+                out[new] = legacy[old]
         return out
 
     def put_settings(self, values: dict) -> dict:
@@ -186,8 +207,12 @@ class LocalStore:
     def _task_out(row: dict, with_content: bool) -> dict:
         row["overrides"] = json.loads(row["overrides"] or "{}")
         row["kind"] = "builtin" if row["gym_id"] else "config"
+        row["has_private"] = bool(row.get("private_gym_id") or row.get("private_content"))
+        row["private_kind"] = ("builtin" if row.get("private_gym_id")
+                               else "config" if row.get("private_content") else None)
         if not with_content:
             row.pop("content", None)
+            row.pop("private_content", None)
         return row
 
     def list_tasks(self) -> list[dict]:
@@ -208,6 +233,13 @@ class LocalStore:
             "updated_at=excluded.updated_at",
             (name, gym_id, content, description, json.dumps(overrides), _now()),
         )
+        return self.get_task(name)
+
+    def put_private_script(self, name: str, *, gym_id: Optional[str],
+                           content: Optional[str]) -> dict:
+        """Set (or, with both None, remove) the private-board scoring script."""
+        self._x("UPDATE tasks SET private_gym_id=?, private_content=?, updated_at=? WHERE name=?",
+                (gym_id, content, _now(), name))
         return self.get_task(name)
 
     def delete_task(self, name: str) -> None:
@@ -245,7 +277,7 @@ class LocalStore:
         self._x("DELETE FROM users WHERE id=?", (uid,))
 
     def submissions_since(self, uid: int, since_iso: str) -> int:
-        return self._q("SELECT COUNT(*) AS n FROM runs WHERE user_id=? AND created_at>=?",
+        return self._q("SELECT COUNT(*) AS n FROM runs WHERE user_id=? AND board='public' AND created_at>=?",
                        (uid, since_iso))[0]["n"]
 
     # ── Runs ─────────────────────────────────────────────────────────
@@ -256,12 +288,20 @@ class LocalStore:
         return row
 
     def create_run(self, *, task_name: str, label: Optional[str], overrides: dict,
-                   user_id: Optional[int] = None, owner: str = "admin") -> int:
+                   user_id: Optional[int] = None, owner: str = "admin",
+                   board: str = "public") -> int:
         return self._x(
-            "INSERT INTO runs (task_name, label, status, overrides, user_id, owner, created_at) "
-            "VALUES (?, ?, 'QUEUED', ?, ?, ?, ?)",
-            (task_name, label, json.dumps(overrides), user_id, owner, _now()),
+            "INSERT INTO runs (task_name, label, board, status, overrides, user_id, owner, created_at) "
+            "VALUES (?, ?, ?, 'QUEUED', ?, ?, ?, ?)",
+            (task_name, label, board, json.dumps(overrides), user_id, owner, _now()),
         )
+
+    def private_used(self, uid: int) -> list[str]:
+        """Tasks this group has already used its single private submission on.
+        A FAILED run does not count (the admin can also delete a run to give the chance back)."""
+        return [r["task_name"] for r in self._q(
+            "SELECT DISTINCT task_name FROM runs WHERE user_id=? AND board='private' "
+            "AND status != 'FAILED'", (uid,))]
 
     def list_runs(self, limit: int = 200, user_id: Optional[int] = None) -> list[dict]:
         if user_id is None:
@@ -271,17 +311,20 @@ class LocalStore:
                            (user_id, limit))
         return [self._run_out(r) for r in rows]
 
-    def leaderboard(self) -> list[dict]:
+    def leaderboard(self, board: str = "public") -> list[dict]:
         """Per task: every group, ranked by its best FINISHED run (higher
         success rate first, shorter duration breaks ties). Groups without a
         finished run on the task are listed last."""
         users = self.list_users()
         runs = self._q(
             "SELECT id, user_id, task_name, status, success_rate, duration_sec, "
-            "created_at, finished_at FROM runs WHERE user_id IS NOT NULL ORDER BY id DESC")
+            "created_at, finished_at FROM runs WHERE user_id IS NOT NULL AND board=? "
+            "ORDER BY id DESC", (board,))
         boards = []
         for task in self.list_tasks():
             name = task["name"]
+            if board == "private" and not task["has_private"]:
+                continue
             rows = []
             for u in users:
                 if u["assigned_task"] not in (None, name):
@@ -323,11 +366,30 @@ class LocalStore:
         cols = ", ".join(f"{k}=?" for k in fields)
         self._x(f"UPDATE runs SET {cols} WHERE id=?", (*fields.values(), rid))
 
+    def private_hold_until(self) -> Optional[datetime]:
+        """Private-board runs are only evaluated after the private submission period ends."""
+        end = self.get_settings().get("private_end")
+        if not end:
+            return None
+        try:
+            d = datetime.fromisoformat(str(end).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        d = d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+        return d if datetime.now(timezone.utc) <= d else None
+
     def claim_next_run(self) -> Optional[dict]:
-        """Oldest QUEUED run, flipped to RUNNING atomically."""
+        """Oldest runnable QUEUED run, flipped to RUNNING atomically.
+
+        Public runs are evaluated in real time. Private runs from groups wait
+        until the private submission period has ended (admin-submitted ones,
+        user_id NULL, are not held, so the private setup can be tested)."""
+        hold = self.private_hold_until() is not None
         with self._lock, self._db:
             row = self._db.execute(
-                "SELECT * FROM runs WHERE status='QUEUED' ORDER BY id LIMIT 1"
+                "SELECT * FROM runs WHERE status='QUEUED' "
+                + ("AND NOT (board='private' AND user_id IS NOT NULL) " if hold else "")
+                + "ORDER BY id LIMIT 1"
             ).fetchone()
             if row is None:
                 return None

@@ -8,10 +8,32 @@
       </div>
     </div>
 
+    <!-- Submission period banner -->
+    <div v-if="win && win.state !== 'open'" class="mb-6 p-4 rounded-2xl border text-sm"
+         :class="win.state === 'before' ? 'bg-amber-500/10 border-amber-500/20 text-amber-200' : 'bg-red-500/10 border-red-500/20 text-red-200'">
+      <template v-if="win.state === 'before'">{{ boardKind === 'private' ? 'Private' : 'Public' }} submissions open on <b>{{ formatLocal(win.start) }}</b>.</template>
+      <template v-else>The {{ boardKind === 'private' ? 'private' : 'public' }} submission period ended on <b>{{ formatLocal(win.end) }}</b>. You can still look at the leaderboards.</template>
+    </div>
+    <div v-else-if="win && win.end" class="mb-6 text-xs text-gray-400">
+      {{ boardKind === 'private' ? 'Private' : 'Public' }} submissions close on <b class="text-gray-200">{{ formatLocal(win.end) }}</b>.
+    </div>
+
+    <!-- Public / Private tabs -->
+    <div class="mb-8 flex gap-1 p-1 rounded-2xl bg-white/5 border border-white/10 w-fit">
+      <button v-for="b in BOARDS" :key="b.value" @click="boardKind = b.value"
+              :class="['px-6 py-2.5 rounded-xl text-xs font-black uppercase tracking-widest transition-all',
+                       boardKind === b.value ? 'bg-brand-500 text-white' : 'text-gray-500 hover:text-white']">
+        {{ b.label }}
+      </button>
+    </div>
+    <p v-if="boardKind === 'private'" class="-mt-4 mb-8 text-xs text-gray-500">
+      Private leaderboard: scored on a separate script, and each group can submit here <b class="text-gray-300">only once per task</b>.
+    </p>
+
     <!-- Per-task leaderboards -->
     <div class="space-y-10">
       <div v-if="!loading && !boards.length" class="glass-card p-12 text-center text-gray-500 text-sm italic">
-        No tasks yet. Your instructor has not set up the evaluation.
+        {{ boardKind === 'private' ? 'No private leaderboard has been set up yet.' : 'No tasks yet. Your instructor has not set up the evaluation.' }}
       </div>
 
       <div v-for="board in boards" :key="board.task">
@@ -138,6 +160,10 @@
                 <span class="px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-tighter bg-brand-500/20 text-brand-400">
                   {{ taskLabel(sub.task_name) }}
                 </span>
+                <span :class="['ml-1.5 px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-tighter',
+                               sub.board === 'private' ? 'bg-amber-500/20 text-amber-300' : 'bg-white/5 text-gray-400']">
+                  {{ sub.board === 'private' ? 'private' : 'public' }}
+                </span>
               </td>
               <td class="px-6 py-4 text-xs text-gray-400">{{ formatLocal(sub.created_at) }}</td>
               <td class="px-6 py-4">
@@ -145,6 +171,7 @@
                   <span :class="['text-[10px] font-black px-2 py-0.5 rounded-full uppercase tracking-tighter w-fit', statusPillClass(sub.status)]">
                     {{ sub.status }}<template v-if="sub.queue_position"> · #{{ sub.queue_position }}</template>
                   </span>
+                  <span v-if="sub.held_until" class="text-[10px] text-amber-300">Private eval starts {{ formatLocal(sub.held_until) }}</span>
                   <div class="h-1 w-full bg-white/5 rounded-full overflow-hidden">
                     <div v-if="runProgress(sub)"
                          class="h-full bg-brand-500 transition-all duration-1000"
@@ -195,9 +222,15 @@
           the success rate over those episodes. The leaderboard shows each group's best finished run,
           with the shorter run winning ties.
         </p>
+        <p>
+          There are two leaderboards. <b class="text-gray-200">Public</b> is for practice and can be used
+          repeatedly (within the quota). <b class="text-gray-200">Private</b> is scored on a different script and
+          each group can submit to it <b class="text-gray-200">only once per task</b>, so send your best model.
+          Submissions are accepted only during the period set by your instructor.
+        </p>
         <p v-if="quotaLimit">
           Each group can submit {{ quotaLimit }} time{{ quotaLimit === 1 ? '' : 's' }} in any 24 hours.
-          Failed runs count toward the limit, so check your zip before uploading.
+          Failed runs count toward the limit, so check your zip before uploading. (Public submissions only.)
         </p>
       </div>
     </section>
@@ -288,6 +321,34 @@
                 </div>
               </div>
 
+              <!-- Which leaderboard -->
+              <div class="space-y-3">
+                <label class="block text-[10px] font-black text-gray-500 uppercase tracking-widest">Leaderboard</label>
+                <div class="grid grid-cols-2 gap-3">
+                  <button @click="form.board = 'public'"
+                          :class="['p-4 rounded-2xl border-2 text-left transition-all',
+                                   form.board === 'public' ? 'border-brand-500 bg-brand-500/10' : 'border-white/10 hover:border-white/20 bg-white/[0.02]']">
+                    <div class="text-sm font-black text-white">Public</div>
+                    <div class="text-[10px] text-gray-500 mt-1">Practice. Limited by the daily quota.</div>
+                  </button>
+                  <button @click="privateBlockReason || (form.board = 'private')" :disabled="!!privateBlockReason"
+                          :class="['p-4 rounded-2xl border-2 text-left transition-all disabled:opacity-50 disabled:cursor-not-allowed',
+                                   form.board === 'private' ? 'border-amber-400 bg-amber-400/10' : 'border-white/10 hover:border-white/20 bg-white/[0.02]']">
+                    <div class="text-sm font-black text-white">Private</div>
+                    <div class="text-[10px] mt-1" :class="privateBlockReason ? 'text-red-300/80' : 'text-amber-300/80'">
+                      {{ privateBlockReason || 'Final score. Only one submission!' }}
+                    </div>
+                  </button>
+                </div>
+                <label v-if="form.board === 'private'" class="flex items-start gap-3 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/20 cursor-pointer">
+                  <input type="checkbox" v-model="form.confirmPrivate" class="mt-0.5 accent-amber-400" />
+                  <span class="text-xs text-amber-100">
+                    I understand my group can submit to the private leaderboard of
+                    <b>{{ taskLabel(form.task) }}</b> only once, and I have checked this is the model I want scored.
+                  </span>
+                </label>
+              </div>
+
               <!-- File Upload -->
               <div class="space-y-3">
                 <label class="block text-[10px] font-black text-gray-500 uppercase tracking-widest">pretrained_model.zip</label>
@@ -357,7 +418,8 @@
                 <div v-if="isSubmitting" class="w-5 h-5 border-2 border-white/20 border-t-white animate-spin rounded-full"></div>
                 <span v-if="isSubmitting && uploadProgress < 100">Uploading {{ uploadProgress }}%</span>
                 <span v-else-if="isSubmitting">Checking zip...</span>
-                <span v-else-if="quotaLimit && quotaLeft === 0">Quota used, try again later</span>
+                <span v-else-if="!windowOpen">{{ subWin.state === 'before' ? `${form.board === 'private' ? 'Private' : 'Public'} board not open yet` : `${form.board === 'private' ? 'Private' : 'Public'} submission period ended` }}</span>
+                <span v-else-if="form.board === 'public' && quotaLimit && quotaLeft === 0">Quota used, try again later</span>
                 <span v-else>Confirm submission</span>
               </button>
               <p class="text-center text-xs text-gray-500 mt-4">By submitting, you agree to the course code of conduct.</p>
@@ -370,7 +432,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import JSZip from 'jszip'
 import { getLeaderboard, listRuns, listTasks, createRun, errorText } from '../api'
@@ -406,11 +468,30 @@ const zipError = ref('')
 const zipWarning = ref('')
 const zipChecked = ref(false)
 const zipChecking = ref(false)
-const form = reactive({ task: '' })
+const form = reactive({ task: '', board: 'public', confirmPrivate: false })
+
+const BOARDS = [{ value: 'public', label: 'Public' }, { value: 'private', label: 'Private' }]
+const boardKind = ref('public')
+// Each leaderboard has its own submission window: `win` is the one being viewed (banner),
+// `subWin` the one of the board a submission would go to.
+const winOf = (kind) => auth.stats?.windows?.[kind] || (kind === 'public' ? auth.stats?.window : null) || null
+const win = computed(() => winOf(boardKind.value))
+const subWin = computed(() => winOf(form.board))
+const windowOpen = computed(() => !subWin.value || subWin.value.state === 'open')
+
+// Why the private board can't be chosen right now ('' = it can).
+const privateBlockReason = computed(() => {
+  const t = tasks.value.find(x => x.name === form.task)
+  if (t && !t.has_private) return 'Not available for this task'
+  if ((auth.stats?.private_used || []).includes(form.task)) return 'Already used for this task'
+  return ''
+})
 
 const canSubmit = computed(() =>
   !!file.value && !!form.task && !zipError.value && !zipChecking.value && !isSubmitting.value
-  && !(quotaLimit.value && quotaLeft.value === 0))
+  && windowOpen.value
+  && (form.board === 'private' ? form.confirmPrivate && !privateBlockReason.value
+      : !(quotaLimit.value && quotaLeft.value === 0)))
 
 let pollTimer = null
 
@@ -427,7 +508,9 @@ function formatRelative(ts) {
 
 async function fetchBoards() {
   try {
-    boards.value = (await getLeaderboard()).data
+    const kind = boardKind.value
+    const data = (await getLeaderboard(kind)).data
+    if (kind === boardKind.value) boards.value = data
   } catch (err) {
     console.error('Leaderboard fetch error:', err)
   } finally {
@@ -450,8 +533,12 @@ async function fetchTasks() {
   } catch { /* the slide-over shows no choices */ }
 }
 
+watch(boardKind, () => { boards.value = []; loading.value = true; fetchBoards() })
+watch(() => form.task, () => { if (privateBlockReason.value) form.board = 'public' })
+
 function openSubmit() {
   submitError.value = ''
+  form.confirmPrivate = false
   form.task = myTask.value || form.task || tasks.value[0]?.name || ''
   isSubmitOpen.value = true
 }
@@ -520,6 +607,7 @@ async function handleSubmit() {
   const fd = new FormData()
   fd.append('file', file.value)
   fd.append('task_name', form.task)
+  fd.append('board', form.board)
   try {
     const { data } = await createRun(fd, (p) => { uploadProgress.value = p })
     ui.toast(`Submission #${data.id} queued`)
