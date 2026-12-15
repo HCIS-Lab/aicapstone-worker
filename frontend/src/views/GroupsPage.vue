@@ -137,8 +137,8 @@
                 </select>
               </td>
               <td class="px-4 py-3 text-center font-mono text-xs"
-                  :class="quota && u.submissions_today >= quota ? 'text-red-400' : 'text-gray-300'">
-                {{ u.submissions_today }}<span v-if="quota" class="text-gray-600">/{{ quota }}</span>
+                  :class="(u.settings?.daily_quota ?? quota) && u.submissions_today >= (u.settings?.daily_quota ?? quota) ? 'text-red-400' : 'text-gray-300'">
+                {{ u.submissions_today }}<span v-if="(u.settings?.daily_quota ?? quota)" class="text-gray-600">/{{ u.settings?.daily_quota ?? quota }}</span>
               </td>
               <td class="px-4 py-3 text-center font-mono text-xs text-gray-300">{{ u.submissions }}</td>
               <td class="px-4 py-3 text-center font-mono text-sm font-black"
@@ -147,6 +147,8 @@
               <td class="px-4 py-3 text-right whitespace-nowrap">
                 <router-link :to="{ path: '/admin/runs', query: { q: u.username } }"
                              class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/5 text-[10px] font-black text-gray-400 hover:text-white uppercase tracking-widest mr-1">Runs</router-link>
+                <button @click="openSettings(u)"
+                        class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/5 text-[10px] font-black text-brand-300 hover:text-white uppercase tracking-widest mr-1">Settings</button>
                 <button @click="resetPassword(u)"
                         class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/5 text-[10px] font-black text-amber-300 hover:text-white uppercase tracking-widest mr-1">Reset</button>
                 <button @click="removeUser(u)"
@@ -157,17 +159,52 @@
         </table>
       </div>
     </div>
+
+    <!-- Per-group settings -->
+    <div v-if="editing" class="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" @click.self="editing = null">
+      <div class="glass-card w-full max-w-2xl max-h-[90vh] overflow-y-auto p-6">
+        <h3 class="text-sm font-black text-white uppercase tracking-widest">{{ editing.username }} — settings</h3>
+        <p class="text-[11px] text-gray-500 mt-1 mb-4">
+          Overrides for this group only. Leave a field empty to use the global value (shown as the placeholder).
+        </p>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div v-for="f in NUM_FIELDS" :key="f.key" class="rounded-xl border border-white/10 bg-surface-900 p-4">
+            <label class="text-[11px] font-bold text-gray-300">{{ f.label }}</label>
+            <input v-model="draft[f.key]" type="number" :min="f.min" step="any" :placeholder="globalText(f.key)"
+                   class="mt-2 w-full bg-surface-950 border border-white/10 rounded-lg px-3 py-2 text-sm text-white font-mono focus:border-brand-500 outline-none" />
+            <div v-if="f.help" class="text-[10px] text-gray-500 mt-1">{{ f.help }}</div>
+          </div>
+        </div>
+        <div v-for="b in ['public', 'private']" :key="b" class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+          <div v-for="side in ['start', 'end']" :key="side" class="rounded-xl border border-white/10 bg-surface-900 p-4">
+            <label class="text-[11px] font-bold text-gray-300 capitalize">{{ b }} {{ side === 'start' ? 'opens' : 'closes' }}</label>
+            <input v-model="draft[`${b}_${side}`]" type="datetime-local"
+                   class="mt-2 w-full bg-surface-950 border border-white/10 rounded-lg px-3 py-2 text-sm text-white font-mono focus:border-brand-500 outline-none" />
+            <div class="text-[10px] text-gray-500 mt-1">Global: {{ globalText(`${b}_${side}`) }}</div>
+          </div>
+        </div>
+        <div v-if="editError" class="mt-3 p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300 text-xs">{{ editError }}</div>
+        <div class="flex gap-2 mt-5 flex-wrap">
+          <button @click="saveSettings" :disabled="savingEdit"
+                  class="px-5 py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-xs font-black text-white uppercase tracking-widest">Save</button>
+          <button @click="Object.keys(draft).forEach(k => draft[k] = '')"
+                  class="px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-black text-gray-300 uppercase tracking-widest hover:text-white">Use global for all</button>
+          <button @click="editing = null"
+                  class="px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-black text-gray-300 uppercase tracking-widest hover:text-white">Cancel</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, nextTick } from 'vue'
+import { ref, reactive, computed, onMounted, nextTick } from 'vue'
 import {
   listUsers, createUser, updateUser, deleteUser, listTasks, getSettings,
   getInitialCredentials, hideInitialCredentials, errorText,
 } from '../api'
 import { useUiStore } from '../stores/ui'
-import { formatLocal } from '../utils/datetime'
+import { formatLocal, toDatetimeLocalInput } from '../utils/datetime'
 import { formatRate, taskLabel } from '../utils/format'
 
 const ui = useUiStore()
@@ -324,12 +361,58 @@ async function removeUser(u) {
   }
 }
 
+// ── Per-group settings ────────────────────────────────────────────
+const NUM_FIELDS = [
+  { key: 'daily_quota', label: 'Public submissions per 24 h', min: 0, help: '0 = unlimited' },
+  { key: 'private_quota', label: 'Private submissions per task', min: 0, help: '0 = unlimited' },
+  { key: 'eval_rounds', label: 'Eval rounds (episodes)', min: 1 },
+  { key: 'episode_length_s', label: 'Episode length (s)', min: 1 },
+]
+const DATE_KEYS = ['public_start', 'public_end', 'private_start', 'private_end']
+const editing = ref(null)
+const draft = reactive({})
+const editError = ref('')
+const savingEdit = ref(false)
+const globals = ref({})
+
+function globalText(key) {
+  const v = globals.value[key]
+  if (DATE_KEYS.includes(key)) return v ? formatLocal(v) : 'no limit'
+  return v === undefined || v === null || v === '' || Number(v) === 0 && key === 'episode_length_s' ? 'default' : String(v)
+}
+
+function openSettings(u) {
+  editError.value = ''
+  for (const f of NUM_FIELDS) draft[f.key] = u.settings?.[f.key] ?? ''
+  for (const k of DATE_KEYS) draft[k] = u.settings?.[k] ? toDatetimeLocalInput(u.settings[k]) : ''
+  editing.value = u
+}
+
+async function saveSettings() {
+  savingEdit.value = true
+  editError.value = ''
+  try {
+    const settings = {}
+    for (const f of NUM_FIELDS) settings[f.key] = draft[f.key] === '' ? null : Number(draft[f.key])
+    for (const k of DATE_KEYS) settings[k] = draft[k] ? new Date(draft[k]).toISOString() : null
+    await updateUser(editing.value.id, { settings })
+    ui.toast(`${editing.value.username} settings saved`)
+    editing.value = null
+    fetchUsers()
+  } catch (err) {
+    editError.value = errorText(err, 'Save failed')
+  } finally {
+    savingEdit.value = false
+  }
+}
+
 onMounted(async () => {
   fetchUsers()
   try {
     const [t, s] = await Promise.all([listTasks(), getSettings()])
     tasks.value = t.data
     quota.value = s.data.daily_quota || 0
+    globals.value = s.data
   } catch { /* table still works */ }
 })
 </script>

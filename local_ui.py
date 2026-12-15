@@ -44,7 +44,7 @@ from pydantic import BaseModel
 from worker_agent import local_runner
 from worker_agent.config import cfg
 from worker_agent.local_store import (
-    DEFAULT_SETTINGS, OVERRIDE_KEYS, default_tasks, get_store,
+    DEFAULT_SETTINGS, GROUP_SETTING_KEYS, OVERRIDE_KEYS, default_tasks, get_store,
 )
 from worker_agent.storage import episodes_path_for, submission_dir, video_path_for, zip_path_for
 
@@ -225,7 +225,8 @@ def _window(settings: Optional[dict] = None, board: str = "public") -> dict:
 
 def _group_stats(user_id: int) -> dict:
     store = get_store()
-    quota = int(store.get_settings().get("daily_quota") or 0)
+    gs = store.group_settings(user_id)  # global settings + this group's overrides
+    quota = int(gs.get("daily_quota") or 0)
     used = store.submissions_since(user_id, _quota_window_start())
     best, rank, total = None, None, 0
     u = store.get_user(user_id)
@@ -239,8 +240,9 @@ def _group_stats(user_id: int) -> dict:
     return {"daily_quota": quota, "submissions_today": used,
             "remaining": None if quota == 0 else max(0, quota - used),
             "best_score": best, "rank": rank, "total_groups": total,
-            "window": _window(board="public"),
-            "windows": {"public": _window(board="public"), "private": _window(board="private")},
+            "window": _window(gs, "public"),
+            "windows": {"public": _window(gs, "public"), "private": _window(gs, "private")},
+            "private_quota": int(gs.get("private_quota") or 0),
             "private_used": store.private_used(user_id)}
 
 
@@ -276,6 +278,29 @@ class UserBody(BaseModel):
     username: Optional[str] = None
     password: Optional[str] = None
     assigned_task: Optional[str] = None
+    settings: Optional[dict] = None   # per-group overrides; empty value = use the global setting
+
+
+def _clean_group_settings(raw: dict) -> dict:
+    """Validate a group's overrides (see GROUP_SETTING_KEYS); empty values drop the override."""
+    out = {}
+    for k, v in (raw or {}).items():
+        if k not in GROUP_SETTING_KEYS or v in (None, ""):
+            continue
+        if k.endswith(("_start", "_end")):
+            d = _parse_iso(v)
+            if d is None:
+                raise HTTPException(status_code=400, detail=f"{k}: not a date/time")
+            out[k] = d.astimezone(timezone.utc).isoformat(timespec="seconds")
+            continue
+        try:
+            num = float(v)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{k} must be a number")
+        if num < 0 or (num == 0 and k in ("eval_rounds", "episode_length_s")):
+            raise HTTPException(status_code=400, detail=f"{k} out of range")
+        out[k] = num if k == "episode_length_s" else int(num)
+    return out
 
 
 def _clean_script(gym_id: Optional[str], content: Optional[str]) -> tuple:
@@ -314,18 +339,18 @@ def _with_file_flags(runs: list[dict]) -> list[dict]:
     """Add has_video / has_zip and, for QUEUED runs, the queue position
     (the run loop claims the lowest id first)."""
     store = get_store()
-    hold = store.private_hold_until()
-    held = lambda r: bool(hold and r["board"] == "private" and r["user_id"] is not None)
+    held = lambda r: bool(r["board"] == "private" and r["user_id"] is not None
+                          and store.private_hold_until(r["user_id"]))
     queued = sorted(r["id"] for r in store.list_runs()
                     if r["status"] == "QUEUED" and not held(r))
-    hold_iso = hold.isoformat(timespec="seconds") if hold else None
     for run in runs:
         run["has_video"] = video_path_for(run["id"]).is_file()
         run["has_zip"] = zip_path_for(run["id"]).is_file()
-        is_held = run["status"] == "QUEUED" and held(run)
-        run["held_until"] = hold_iso if is_held else None
-        run["queue_position"] = (queued.index(run["id"]) + 1
-                                 if run["status"] == "QUEUED" and not is_held else None)
+        hold = store.private_hold_until(run["user_id"]) if (
+            run["status"] == "QUEUED" and held(run)) else None
+        run["held_until"] = hold.isoformat(timespec="seconds") if hold else None
+        run["queue_position"] = (queued.index(run["id"])+1
+                                 if run["status"] == "QUEUED" and not hold else None)
     return runs
 
 
@@ -486,6 +511,15 @@ def build_router() -> APIRouter:
             _drop_sessions(uid)  # sessions carry the old name
         if "assigned_task" in body.model_fields_set:
             fields["assigned_task"] = _task_or_none(body.assigned_task)
+        if "settings" in body.model_fields_set:
+            gs = _clean_group_settings(body.settings or {})
+            merged = {**store.get_settings(), **gs}
+            for board in ("public", "private"):
+                a, b = _parse_iso(merged.get(f"{board}_start")), _parse_iso(merged.get(f"{board}_end"))
+                if a and b and b <= a:
+                    raise HTTPException(status_code=400,
+                                        detail=f"{board} period: end must be after the start")
+            fields["settings"] = json.dumps(gs)
         if body.password:
             fields["password_hash"] = hash_password(_check_password(body.password))
             _forget_initial(fields.get("username", user["username"]))
@@ -661,7 +695,8 @@ def build_router() -> APIRouter:
             if u["assigned_task"] and task_name != u["assigned_task"]:
                 raise HTTPException(status_code=403,
                                     detail=f"your group is assigned to '{u['assigned_task']}'")
-            win = _window(board=board)
+            gs = store.group_settings(user.user_id)
+            win = _window(gs, board)
             if win["state"] != "open":
                 raise HTTPException(
                     status_code=403,
@@ -670,13 +705,14 @@ def build_router() -> APIRouter:
             if board == "private" and task_name in store.private_used(user.user_id):
                 raise HTTPException(
                     status_code=409,
-                    detail="your group has already used its one private submission for this task")
+                    detail="your group has used all its private submissions for this task")
             stats = _group_stats(user.user_id)
             # The daily quota is for public submissions; private has its own one-shot limit.
             if board == "public" and stats["remaining"] == 0:
                 raise HTTPException(status_code=429,
                                     detail=f"daily quota used ({stats['daily_quota']} per 24 h)")
-            overrides, label = {}, ""  # groups can't change how they are graded
+            # Groups can't change how they are graded; the admin can set it per group.
+            overrides, label = _clean_overrides(u.get("settings") or {}), ""
         rid = store.create_run(task_name=task_name, label=label.strip() or None,
                                overrides=overrides, user_id=user.user_id,
                                owner=user.username, board=board)

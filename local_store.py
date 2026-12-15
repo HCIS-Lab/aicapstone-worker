@@ -27,6 +27,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "record_video": True,
     "action_horizon": None,    # None = from the checkpoint / per-policy default
     "daily_quota": 3,          # submissions per group per 24 h; 0 = unlimited
+    "private_quota": 1,        # private-board submissions per group per task
     # Submission windows, one per leaderboard. ISO UTC; None = no limit on that side.
     "public_start": None,      # groups may submit to the public board from here ...
     "public_end": None,        # ... until here (public cutoff)
@@ -61,6 +62,9 @@ def default_tasks() -> list[dict]:
 
 # Per-task and per-run overrides of the global settings.
 OVERRIDE_KEYS = ("eval_rounds", "episode_length_s")
+# Settings a group may override (admin, Groups page); absent = the global value.
+GROUP_SETTING_KEYS = ("daily_quota", "private_quota", "public_start", "public_end",
+                      "private_start", "private_end", "eval_rounds", "episode_length_s")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -86,6 +90,7 @@ CREATE TABLE IF NOT EXISTS users (
     username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
     password_hash TEXT NOT NULL,
     assigned_task TEXT,            -- NULL = may submit to any task
+    settings      TEXT,            -- JSON of per-group overrides of the global settings
     created_at    TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS runs (
@@ -132,6 +137,7 @@ class LocalStore:
                 if col not in cols:
                     self._db.execute(f"ALTER TABLE runs ADD COLUMN {col} {typ}")
             for tbl, col, typ in (("runs", "board", "TEXT NOT NULL DEFAULT 'public'"),
+                                  ("users", "settings", "TEXT"),
                                   ("tasks", "private_gym_id", "TEXT"),
                                   ("tasks", "private_content", "TEXT")):
                 have = {r[1] for r in self._db.execute(f"PRAGMA table_info({tbl})")}
@@ -246,14 +252,23 @@ class LocalStore:
         self._x("DELETE FROM tasks WHERE name=?", (name,))
 
     # ── Users (student groups; the admin is not stored here) ─────────
-    _USER_COLS = "id, username, assigned_task, created_at"
+    _USER_COLS = "id, username, assigned_task, settings, created_at"
+
+    @staticmethod
+    def _user_out(row: dict) -> dict:
+        try:
+            row["settings"] = json.loads(row.get("settings") or "{}")
+        except ValueError:
+            row["settings"] = {}
+        return row
 
     def list_users(self) -> list[dict]:
-        return self._q(f"SELECT {self._USER_COLS} FROM users ORDER BY username")
+        return [self._user_out(r) for r in
+                self._q(f"SELECT {self._USER_COLS} FROM users ORDER BY username")]
 
     def get_user(self, uid: int) -> Optional[dict]:
         rows = self._q(f"SELECT {self._USER_COLS} FROM users WHERE id=?", (uid,))
-        return rows[0] if rows else None
+        return self._user_out(rows[0]) if rows else None
 
     def get_user_auth(self, username: str) -> Optional[dict]:
         rows = self._q("SELECT * FROM users WHERE username=?", (username,))
@@ -296,12 +311,24 @@ class LocalStore:
             (task_name, label, board, json.dumps(overrides), user_id, owner, _now()),
         )
 
+    def group_settings(self, uid: Optional[int]) -> dict:
+        """Global settings with this group's overrides applied."""
+        s = self.get_settings()
+        u = self.get_user(uid) if uid is not None else None
+        for k, v in ((u or {}).get("settings") or {}).items():
+            if k in GROUP_SETTING_KEYS and v not in (None, ""):
+                s[k] = v
+        return s
+
     def private_used(self, uid: int) -> list[str]:
-        """Tasks this group has already used its single private submission on.
+        """Tasks on which this group has used up its private submissions (private_quota).
         A FAILED run does not count (the admin can also delete a run to give the chance back)."""
+        quota = int(self.group_settings(uid).get("private_quota") or 0)
+        if quota <= 0:
+            return []
         return [r["task_name"] for r in self._q(
-            "SELECT DISTINCT task_name FROM runs WHERE user_id=? AND board='private' "
-            "AND status != 'FAILED'", (uid,))]
+            "SELECT task_name FROM runs WHERE user_id=? AND board='private' "
+            "AND status != 'FAILED' GROUP BY task_name HAVING COUNT(*) >= ?", (uid, quota))]
 
     def list_runs(self, limit: int = 200, user_id: Optional[int] = None) -> list[dict]:
         if user_id is None:
@@ -366,9 +393,9 @@ class LocalStore:
         cols = ", ".join(f"{k}=?" for k in fields)
         self._x(f"UPDATE runs SET {cols} WHERE id=?", (*fields.values(), rid))
 
-    def private_hold_until(self) -> Optional[datetime]:
-        """Private-board runs are only evaluated after the private submission period ends."""
-        end = self.get_settings().get("private_end")
+    def private_hold_until(self, user_id: Optional[int] = None) -> Optional[datetime]:
+        """Private-board runs are only evaluated after the group's private period ends."""
+        end = self.group_settings(user_id).get("private_end")
         if not end:
             return None
         try:
@@ -382,23 +409,27 @@ class LocalStore:
         """Oldest runnable QUEUED run, flipped to RUNNING atomically.
 
         Public runs are evaluated in real time. Private runs from groups wait
-        until the private submission period has ended (admin-submitted ones,
-        user_id NULL, are not held, so the private setup can be tested)."""
-        hold = self.private_hold_until() is not None
+        until that group's private submission period has ended (admin-submitted
+        ones, user_id NULL, are not held, so the private setup can be tested)."""
+        row = None
+        # Decide outside the lock: the hold check reads settings, which takes it too.
+        for cand in self._q("SELECT * FROM runs WHERE status='QUEUED' ORDER BY id"):
+            if (cand["board"] == "private" and cand["user_id"] is not None
+                    and self.private_hold_until(cand["user_id"])):
+                continue
+            row = cand
+            break
+        if row is None:
+            return None
         with self._lock, self._db:
-            row = self._db.execute(
-                "SELECT * FROM runs WHERE status='QUEUED' "
-                + ("AND NOT (board='private' AND user_id IS NOT NULL) " if hold else "")
-                + "ORDER BY id LIMIT 1"
-            ).fetchone()
-            if row is None:
-                return None
-            self._db.execute(
+            cur = self._db.execute(
                 "UPDATE runs SET status='RUNNING', started_at=?, phase='staging', "
                 "episode=NULL, episode_total=NULL, success_rate=NULL, "
-                "error_message=NULL, finished_at=NULL WHERE id=?",
+                "error_message=NULL, finished_at=NULL WHERE id=? AND status='QUEUED'",
                 (_now(), row["id"]),
             )
+            if cur.rowcount == 0:  # cancelled meanwhile
+                return None
         return self.get_run(row["id"])
 
     def delete_run(self, rid: int) -> None:

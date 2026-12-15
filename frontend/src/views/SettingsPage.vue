@@ -167,6 +167,8 @@ const FIELDS = [
     help: 'Actions executed per policy query. Empty = the checkpoint / policy default.' },
   { key: 'daily_quota', label: 'Submissions per group per 24 h', type: 'int', min: 0, step: 1,
     help: 'How many models each student group may submit in any 24-hour window. 0 = unlimited. Admin uploads are not counted.' },
+  { key: 'private_quota', label: 'Private submissions per group per task', type: 'int', min: 1, step: 1,
+    help: 'How many models each group may submit to the private leaderboard, per task (default 1). A group can be given a different number on the Groups page.' },
   { key: 'record_video', label: 'Record eval video', type: 'bool',
     help: 'Save an mp4 of the run for replay. Costs some GPU time and disk.' },
 ]

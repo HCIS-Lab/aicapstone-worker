@@ -27,7 +27,7 @@
       </button>
     </div>
     <p v-if="boardKind === 'private'" class="-mt-4 mb-8 text-xs text-gray-500">
-      Private leaderboard: scored on a separate script, and each group can submit here <b class="text-gray-300">only once per task</b>.
+      Private leaderboard: scored on a separate script, and each group can submit here <b class="text-gray-300">{{ privateQuotaText }} per task</b>.
     </p>
 
     <!-- Per-task leaderboards -->
@@ -225,7 +225,7 @@
         <p>
           There are two leaderboards. <b class="text-gray-200">Public</b> is for practice and can be used
           repeatedly (within the quota). <b class="text-gray-200">Private</b> is scored on a different script and
-          each group can submit to it <b class="text-gray-200">only once per task</b>, so send your best model.
+          each group can submit to it <b class="text-gray-200">{{ privateQuotaText }} per task</b>, so send your best model.
           Submissions are accepted only during the period set by your instructor.
         </p>
         <p v-if="quotaLimit">
@@ -476,6 +476,10 @@ const boardKind = ref('public')
 // `subWin` the one of the board a submission would go to.
 const winOf = (kind) => auth.stats?.windows?.[kind] || (kind === 'public' ? auth.stats?.window : null) || null
 const win = computed(() => winOf(boardKind.value))
+const privateQuotaText = computed(() => {
+  const n = auth.stats?.private_quota
+  return !n && n !== 0 ? 'only once' : n === 0 ? 'any number of times' : n === 1 ? 'only once' : `up to ${n} times`
+})
 const subWin = computed(() => winOf(form.board))
 const windowOpen = computed(() => !subWin.value || subWin.value.state === 'open')
 
