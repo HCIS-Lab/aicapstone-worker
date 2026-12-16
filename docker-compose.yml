@@ -23,12 +23,14 @@ services:
     env_file: .env
     volumes:
       # Policy zips, logs, videos.
-      - worker_storage:/var/lib/worker-agent/storage
+      - /media/hcis-s15/ssd24/aicapstone-worker-data/storage:/var/lib/worker-agent/storage
       # Tasks, settings, run history (local.db).
-      - worker_state:/var/lib/worker-agent/state
+      - /media/hcis-s15/ssd24/aicapstone-worker-data/state:/var/lib/worker-agent/state
       # Omniverse asset cache — multi-GB and slow to warm; kept across
       # container recreations. `docker compose down -v` wipes it.
-      - worker_ov_cache:/root/.cache/ov
+      - /media/hcis-s15/ssd24/aicapstone-worker-data/ov_cache:/root/.cache/ov
+      # HuggingFace weights/tokenizers (GR00T, SmolVLM, paligemma ...): kept across recreations.
+      - /media/hcis-s15/ssd24/aicapstone-worker-data/hf_cache:/root/.cache/huggingface
     # One GPU per worker; setup.sh picks a free GPU_ID.
     runtime: nvidia
     environment:
@@ -40,7 +42,3 @@ services:
       timeout: 5s
       retries: 3
 
-volumes:
-  worker_storage:
-  worker_state:
-  worker_ov_cache:
