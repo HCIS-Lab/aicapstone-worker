@@ -50,14 +50,16 @@ _LEGACY_BUILTIN = {
 
 
 def default_tasks() -> list[dict]:
-    """[{name, description, content}] from default_tasks/, sorted by name.
+    """[{name, description, content, private_content}] from default_tasks/ (+ private/), sorted by name.
     The description is the first line of the file's docstring."""
     out = []
     for f in sorted(DEFAULT_TASKS_DIR.glob("*.py")):
         content = f.read_text(encoding="utf-8")
         doc = ast.get_docstring(ast.parse(content)) or ""
+        priv = DEFAULT_TASKS_DIR / "private" / f.name
         out.append({"name": f.stem, "description": doc.split("\n", 1)[0].strip(),
-                    "content": content})
+                    "content": content,
+                    "private_content": priv.read_text(encoding="utf-8") if priv.is_file() else None})
     return out
 
 # Per-task and per-run overrides of the global settings.
@@ -180,6 +182,13 @@ class LocalStore:
                 self.put_task(t["name"], gym_id=None, content=t["content"],
                               description=t["description"], overrides={})
                 written.append(t["name"])
+                cur = self.get_task(t["name"])
+            # The private board's scoring script (default_tasks/private/), unless the admin set one.
+            if (t.get("private_content") and cur is not None
+                    and not cur["has_private"]):
+                self.put_private_script(t["name"], gym_id=None, content=t["private_content"])
+                if t["name"] not in written:
+                    written.append(t["name"])
         return written
 
     # ── Settings ─────────────────────────────────────────────────────

@@ -132,6 +132,14 @@ def _write_initial(rows: list[dict]) -> None:
     f.chmod(0o600)
 
 
+def _remember_initial(username: str, password: str, task: Optional[str]) -> None:
+    """Keep a group's current password in initial_groups.csv (added or replaced), so the
+    admin can still look it up on the Groups page after a reset."""
+    rows = [r for r in _read_initial() if r["group"] != username]
+    rows.append({"group": username, "password": password, "task": task or ""})
+    _write_initial(rows)
+
+
 def _forget_initial(username: str) -> None:
     """A group's generated password stops being shown once it changes."""
     rows = _read_initial()
@@ -522,7 +530,8 @@ def build_router() -> APIRouter:
             fields["settings"] = json.dumps(gs)
         if body.password:
             fields["password_hash"] = hash_password(_check_password(body.password))
-            _forget_initial(fields.get("username", user["username"]))
+            _remember_initial(fields.get("username", user["username"]), body.password,
+                              fields.get("assigned_task", user["assigned_task"]))
             _drop_sessions(uid)
         store.update_user(uid, **fields)
         return store.get_user(uid)
