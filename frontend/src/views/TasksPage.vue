@@ -24,7 +24,7 @@
         </h3>
         <p class="text-xs text-gray-500 mt-2 mb-4 max-w-2xl">
           Used to score submissions that students send to the <b class="text-gray-300">private</b> leaderboard (each group can
-          submit there once). Usually the same task with different object positions, lighting or seed than the public one.
+          submit there a limited number of times, set in Settings). Usually the same task with different object positions, lighting or seed than the public one.
           Saving here does not change the public script.
         </p>
         <div class="rounded-2xl border border-white/10 bg-surface-900 p-5 space-y-4">
@@ -37,6 +37,10 @@
               </button>
             </div>
             <div v-if="priv.kind === 'config'" class="flex gap-2 flex-wrap">
+              <button v-if="privDefault" @click="privFromDefault"
+                      class="px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 text-[10px] font-black text-amber-300 uppercase tracking-widest hover:text-white">
+                Restore default private script
+              </button>
               <button @click="privFromPublic"
                       class="px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 text-[10px] font-black text-amber-300 uppercase tracking-widest hover:text-white">
                 Copy from public script
@@ -431,6 +435,14 @@ async function openPriv(t) {
   } catch (err) {
     ui.toast(errorText(err), 'error')
   }
+}
+
+const privDefault = computed(() =>
+  priv.value ? defaults.value.find(d => d.name === priv.value.name && d.private_content) : null)
+
+function privFromDefault() {
+  priv.value.kind = 'config'
+  priv.value.content = privDefault.value.private_content
 }
 
 function privFromPublic() {
